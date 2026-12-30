@@ -24,14 +24,18 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
+        <!-- The bookmarks line: under the title bar, however tall musician's mode makes it -->
         <LinearLayout
             android:id="@+id/musicButtonPanel"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_alignParentTop="true"
-            android:layout_marginTop="30dip"
+            android:layout_below="@+id/document_title_bar"
+            android:layout_alignWithParentIfMissing="true"
             android:orientation="horizontal"
-            android:padding="2dip">
+            android:paddingLeft="8dip"
+            android:paddingTop="6dip"
+            android:paddingRight="8dip"
+            android:paddingBottom="2dip">
 
             <HorizontalScrollView
                 android:layout_width="match_parent"
@@ -56,31 +60,32 @@
                 android:tint="@color/lt_grey_dima" />
         </LinearLayout>
 
-        <LinearLayout
+        <!-- Musician's tap zones, each placed on its own: the user drags them about and sizes
+             them while the scrolling is paused. DocumentWrapperUI lays them out. -->
+        <FrameLayout
+            android:id="@+id/tapZones"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_alignParentTop="true"
-            android:layout_marginTop="94dip"
-            android:orientation="horizontal">
+            android:layout_height="match_parent"
+            android:layout_below="@+id/document_title_bar"
+            android:layout_alignWithParentIfMissing="true">
 
             <TextView
                 android:id="@+id/line1"
-                android:layout_width="match_parent"
+                android:layout_width="120dip"
                 android:layout_height="220dip"
-                android:layout_weight="1"
-                android:background="@drawable/bg_border_ltgray_dash" />
+                android:layout_gravity="top|left"
+                android:layout_marginTop="64dip" />
 
-            <View
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_weight="1" />
+            <TextView
+                android:id="@+id/line2"
+                android:layout_width="120dip"
+                android:layout_height="220dip"
+                android:layout_gravity="top|left"
+                android:layout_marginTop="64dip" />
 
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginLeft="5dip"
-                android:layout_marginRight="5dip"
-                android:layout_weight="3"
                 android:orientation="vertical"
                 android:visibility="gone">
 
@@ -88,7 +93,6 @@
                     android:id="@+id/lineClose"
                     android:layout_width="match_parent"
                     android:layout_height="105dip"
-                    android:layout_weight="0"
                     app:text="x" />
 
                 <com.foobnix.pdf.search.view.BgClickbaleView
@@ -96,17 +100,9 @@
                     android:layout_width="match_parent"
                     android:layout_height="105dip"
                     android:layout_marginTop="10dip"
-                    android:layout_weight="0"
                     app:text="1" />
             </LinearLayout>
-
-            <TextView
-                android:id="@+id/line2"
-                android:layout_width="match_parent"
-                android:layout_height="220dip"
-                android:layout_weight="1"
-                android:background="@drawable/bg_border_ltgray_dash" />
-        </LinearLayout>
+        </FrameLayout>
 
         <com.foobnix.pdf.info.view.DrawView
             android:id="@+id/drawView"
@@ -159,9 +155,9 @@
             android:paddingLeft="10dip"
             android:paddingRight="10dip"
             android:singleLine="true"
-            android:text="718"
             android:textSize="16sp"
-            android:textStyle="bold" />
+            android:textStyle="bold"
+            android:visibility="gone" />
 
 
         <include
@@ -218,6 +214,17 @@
             android:layout_marginBottom="10dip"
             android:visibility="gone" />
 
+        <!-- The drawing panel when pinned: above the bottom bar, and at the foot of the screen
+             while the bars are away, so it stays when the book's panels are closed. See
+             DrawPanel.showDocked. -->
+        <FrameLayout
+            android:id="@+id/drawDock"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_above="@+id/bottomBar1"
+            android:layout_alignWithParentIfMissing="true"
+            android:visibility="gone" />
+
         <FrameLayout
             android:id="@+id/overlay"
             android:layout_width="match_parent"
@@ -227,6 +234,8 @@
         <TextView
             android:id="@+id/toastBrightnessText"
             android:layout_width="wrap_content"
+            android:gravity="center_vertical"
+            android:includeFontPadding="false"
             android:layout_height="wrap_content"
             android:layout_centerInParent="true"
             android:background="@drawable/bg_my_toast"

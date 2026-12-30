@@ -26,20 +26,19 @@ public final class Engines {
      * Whether MuPDF is in this build. When it is not, there is no second engine to fall back to
      * and nothing asks the user to choose one: {@link com.foobnix.model.AppState#getPdfEngine()}
      * and {@link com.foobnix.model.AppState#getEpubEngine()} answer with the only engine there is,
-     * whatever the stored setting says - which matters because a JS flavour carries the
+     * whatever the stored setting says - which matters because a WebView flavour carries the
      * application ID of the flavour it replaces, so it is installed over it and reads its
      * settings.
      */
-    public static final boolean IS_MUPDF = !LibreraBuildConfig.FLAVOR.endsWith("JS");
+    // The WebView flavours are proW and fdroidW; no flavour with MuPDF ends in a capital W
+    public static final boolean IS_MUPDF = !LibreraBuildConfig.FLAVOR.endsWith("W");
 
     /**
-     * Whether the reader picks the engines: the fdroid and pro flavours, which carry MuPDF and the
-     * JS engines (PDFium, foliate-js) side by side. Every other MuPDF flavour renders with MuPDF
-     * alone, as it always has, and a JS flavour has only the JS engines - in both there is
-     * nothing to choose, so the settings are not shown and a stored choice is not read.
+     * Whether the reader picks the engines: every flavour with MuPDF, which carries the JS engines
+     * (PDFium, foliate-js) beside it. A WebView flavour has only the JS engines, so there is nothing to
+     * choose: the settings are not shown and a stored choice is not read.
      */
-    public static final boolean IS_ENGINE_CHOICE = IS_MUPDF
-            && ("fdroid".equals(LibreraBuildConfig.FLAVOR) || "pro".equals(LibreraBuildConfig.FLAVOR));
+    public static final boolean IS_ENGINE_CHOICE = IS_MUPDF;
 
     /** MuPDF and its JNI, {@code lib<this>.so}, in the flavours built with it. */
     public static final String MUPDF_LIBRARY = "mupdf";
@@ -49,8 +48,15 @@ public final class Engines {
      * {@code lib<name>.so} each. libarchive.so and liblame.so are loaded by the classes that use
      * them ({@link com.foobnix.ext.NativeArchive}, the MP3 encoder).
      */
-    public static final String[] NATIVE_LIBRARIES = {"djvu", "mobi", "antiword", "hqx"};
+    public static final String[] NATIVE_LIBRARIES = {"djvu", "mobi", "hqx"};
 
     private Engines() {
     }
+
+    /**
+     * The engines the self test opens books with, on its own thread only, so a book read at
+     * the same time keeps the reader's settings: {pdf, epub}, each an AppState engine constant
+     * or -1 for the setting. See com.foobnix.work.SelfTestWorker.
+     */
+    public static final ThreadLocal<int[]> TEST_ENGINES = new ThreadLocal<>();
 }

@@ -1,6 +1,5 @@
 package com.foobnix.model;
 
-import com.foobnix.LibreraBuildConfig;
 
 import static com.foobnix.pdf.info.Playlists.L_PLAYLIST_RECENT;
 
@@ -36,6 +35,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -54,7 +54,7 @@ public class AppState {
     public static final String JPG = "JPG";
     public static final String[] LIBRE_EXT = ".odp, .pptx, .ppt" .split(", ");
     public static final String[] OTHER_BOOK_EXT =
-            ".abw, .docm, .lwp, .n, .rst, .sdw, .tex, .wpd, .wps, .zabw, .cbc, .chm, .lit, .lrf, .oeb, .pml, .rb, .snb, .tcr, .txtz, .azw1, .tpz" .split(
+            ".abw, .docm, .lwp, .n, .rst, .sdw, .tex, .wpd, .wps, .zabw, .cbc, .lrf, .oeb, .pml, .rb, .snb, .tcr, .txtz, .azw1, .tpz" .split(
                     ", ");
     public static final String[] OTHER_ARCH_EXT =
             ".img, .rar, .7z, .arj, .bz2, .bzip2, .tbz2, .tbz, .txz, .cab, .gz, .gzip, .tgz, .iso, .lzh, .lha, .lzma, .tar, .xar, .z, .taz, .xz, .dmg" .split(
@@ -69,6 +69,12 @@ public class AppState {
     public static final int FULL_SCREEN_NORMAL = 0;
     public static final int FULL_SCREEN_FULLSCREEN = 1;
     public static final int FULL_SCREEN_FULLSCREEN_CUTOUT = 2;
+    // The pen's colours for drawing on a PDF: few, and each one reads on a white page
+    public static final List<String> DRAW_COLORS = Arrays.asList("#E53935", "#FB8C00", "#FDD835", "#43A047", "#1E88E5", "#8E24AA",
+            "#D81B60", "#000000");
+    // The pen's widths, thinnest first; each solid or dotted (editLineDashed)
+    public static final List<Float> DRAW_WIDTHS = Arrays.asList(0.5f, 0.75f, 1f, 2f, 3f);
+
     public static final List<String> COLORS = Arrays.asList(//
             "#000001", //
             "#000002", //
@@ -128,20 +134,91 @@ public class AppState {
             "#00897B", //
             "#FFFFFF", //
             "#000000");
-    public final static String OPDS_DEFAULT = "" + //
+    /**
+     * The catalogs a first start has, the same ones LibreraX offers: url, name, description,
+     * icon and the language of its books (empty for every language). Those in the language of
+     * the phone come first.
+     */
+    private static final String[][] OPDS_CATALOGS = {
+            {"https://www.gutenberg.org/ebooks.opds/", "Project Gutenberg", "Free eBooks since 1971", ""},
+            {"https://unglue.it/api/opds/", "Unglue.it", "Free Creative Commons eBooks", "en"},
+            {"https://firesidefolio.com/opds/catalog", "Fireside Folio", "Free public-domain books, comics and magazines", "en"},
+            {"https://gallica.bnf.fr/opds", "Gallica", "Bibliothèque nationale de France", "fr"},
+            {"https://www.ebooksgratuits.com/opds/", "Ebooks libres et gratuits", "Livres numériques gratuits", "fr"},
+            {"https://ebooks-bnr.com/opds/", "Bibliothèque numérique romande", "Ebooks gratuits", "fr"},
+            {"https://www.textos.info/catalogo.atom", "textos.info", "Biblioteca virtual abierta y gratuita", "es"},
+    };
 
-            //"https://www.feedbooks.com/catalog.atom,Feedbooks,Free ebooks,assets://opds/feedbooks.ico;" + //
-            "https://m.gutenberg.org/ebooks.opds/,Project Gutenberg,Free ebooks since 1971,assets://opds/opds.png;" +
-            //
-            "https://bookserver.archive.org/catalog/,Internet Archive,Internet Archive,assets://opds/opds.png;" +
-            //
-//            "http://opds.oreilly.com/opds/,O'Reilly,O'Reilly,assets://opds/opds.png;" + //
-            //"http://www.epubbud.com/feeds/catalog.atom,ePubBud Children's books,ePubBud Children's books,assets://opds/opds.png;" + //
+    /** The catalogs the app had before, as they were kept: taken away from the list once. */
+    private static final List<String> OPDS_OLD_DEFAULTS = Arrays.asList(
+            "https://m.gutenberg.org/ebooks.opds/,Project Gutenberg,Free ebooks since 1971,assets://opds/opds.png;",
+            "https://bookserver.archive.org/catalog/,Internet Archive,Internet Archive,assets://opds/opds.png;",
+            SamlibOPDS.ROOT_AWARDS + ",Top Books to Read, Complete award winners listing,assets://opds/rating.png;");
 
-            SamlibOPDS.ROOT_AWARDS + ",Top Books to Read, Complete award winners listing,assets://opds/rating.png;"
-            //
-            // end
-            ;
+    public static String opdsDefaults() {
+        final String language = Locale.getDefault().getLanguage();
+        final StringBuilder first = new StringBuilder();
+        final StringBuilder rest = new StringBuilder();
+        for (String[] c : OPDS_CATALOGS) {
+            final String line = c[0] + "," + c[1] + "," + c[2] + ",assets://opds/opds.png;";
+            (c[3].isEmpty() || c[3].equals(language) ? first : rest).append(line);
+        }
+        return first.toString() + rest;
+    }
+
+    /**
+     * The built-in catalogs back, all of them and in their order, after the catalogs added by
+     * hand, which stay: a restore must not lose a catalog of one's own and its login.
+     */
+    public static String opdsRestored(String links) {
+        final String defaults = opdsDefaults();
+        final StringBuilder own = new StringBuilder();
+        if (links != null) {
+            for (String line : links.split(";")) {
+                if (line.trim().isEmpty() || line.indexOf(',') < 0) {
+                    continue;
+                }
+                final String url = line.substring(0, line.indexOf(','));
+                boolean builtIn = false;
+                for (String[] c : OPDS_CATALOGS) {
+                    builtIn |= c[0].equals(url);
+                }
+                if (!builtIn) {
+                    own.append(line).append(';');
+                }
+            }
+        }
+        return own + defaults;
+    }
+
+    /**
+     * The list kept from before, with the old built-in catalogs swapped for the new ones: the
+     * catalogs added by hand stay where they are, the new ones after them. The same list when
+     * there is nothing to swap.
+     */
+    public static String opdsMigrated(String links) {
+        if (links == null) {
+            return opdsDefaults();
+        }
+        boolean old = false;
+        for (String line : OPDS_OLD_DEFAULTS) {
+            if (links.contains(line)) {
+                links = links.replace(line, "");
+                old = true;
+            }
+        }
+        if (!old) {
+            return links;
+        }
+        final StringBuilder res = new StringBuilder(links);
+        for (String line : opdsDefaults().split(";")) {
+            if (!links.contains(line.substring(0, line.indexOf(',')))) {
+                res.append(line).append(';');
+            }
+        }
+        return res.toString();
+    }
+
     public final static String READ_COLORS_DEAFAUL =
             // (name),(bg),(text),(0-day 1-nigth)
             "" + //
@@ -150,7 +227,9 @@ public class AppState {
                     "3,#f9f5e8,#333333,0;" + //
                     //
                     "A,#3a3a3a,#c8c8c8,1;" + //
-                    "B,#000000,#8cffb5,1;" + //
+                    // A warm dark sepia: softer than black at night, and told apart from it on a
+                    // PDF too, where only the page colour is taken
+                    "B,#2b2620,#d8c7a3,1;" + //
                     "C,#000000,#ffffff,1;"; //
     public static final String TTS_REPLACEMENTS =
 
@@ -175,6 +254,10 @@ public class AppState {
     public final static int MODE_LANGUAGES = 10;
     public final static int MODE_PUBLICATION_DATE = 11;
     public final static int MODE_PUBLISHER = 12;
+    public final static int SYNC_SORT_DATE = 0;
+    public final static int SYNC_SORT_TITLE = 1;
+    public final static int SYNC_SORT_AUTHOR = 2;
+    public final static int SYNC_SORT_PROGRESS = 3;
     public final static int BOOKMARK_MODE_BY_DATE = 1;
     public final static int BOOKMARK_MODE_BY_BOOK = 2;
     // end
@@ -205,6 +288,10 @@ public class AppState {
     public final static int PDF_ENGINE_MUPDF = 0;
     public final static int PDF_ENGINE_PDFIUM = 1;
     /** Which engine lays out a reflowable book: see {@link #epubEngine}. */
+    /** What becomes of the annotations drawn on a PDF as it closes: see {@link #annotationsSaveMode}. */
+    public final static int ANNOTATIONS_DONT_SAVE = 0;
+    public final static int ANNOTATIONS_ASK = 1;
+    public final static int ANNOTATIONS_SAVE_AUTO = 2;
     public final static int EPUB_ENGINE_MUPDF = 0;
     public final static int EPUB_ENGINE_FOLIATE = 1;
     public final static int PAGE_NUMBER_FORMAT_NUMBER = 0;
@@ -217,6 +304,10 @@ public class AppState {
     public final static int READING_MODE_SCROLL = 1;
     public final static int READING_MODE_BOOK = 2;
     public final static int READING_MODE_MUSICIAN = 3;
+
+    public final static int MUSIC_BUTTON_SMALL = 0;
+    public final static int MUSIC_BUTTON_NORMAL = 1;
+    public final static int MUSIC_BUTTON_LARGE = 2;
     public final static int READING_MODE_TAG_MANAGER = 4;
     public final static int READING_MODE_OPEN_WITH = 5;
     public final static int READING_MODE_SELECT_MODE = 6;
@@ -251,7 +342,6 @@ public class AppState {
     public static final int BOOKMARK_SORT_DATE_ASC = 2;
     public static final int BOOKMARK_SORT_DATE_DESC = 3;
     public static Map<String, String[]> CONVERTERS = new LinkedHashMap<>();
-    public static Map<String, String> TTS_ENGINES = new LinkedHashMap<>();
     public static int COLOR_WHITE = Color.WHITE;
     public static int COLOR_WHITE_2 = Color.parseColor("#c8c8c8");
     // public static int COLOR_BLACK = Color.parseColor("#030303");
@@ -323,21 +413,21 @@ public class AppState {
                         ", "));
     }
 
-    static {
-        TTS_ENGINES.put("Google Text-to-Speech",
-                "https://play.google.com/store/apps/details?id=com.google.android.tts");
-        TTS_ENGINES.put("Acapela TTS Voices",
-                "https://play.google.com/store/apps/details?id=com.acapelagroup.android.tts");
-        TTS_ENGINES.put("Vocalizer TTS Voice",
-                "https://play.google.com/store/apps/details?id=es.codefactory.vocalizertts");
-        TTS_ENGINES.put("RHVoice",
-                "https://play.google.com/store/apps/details?id=com.github.olga_yakovleva.rhvoice.android");
-        TTS_ENGINES.put("SherpaTTS (F-Droid)", "https://f-droid.org/packages/org.woheller69.ttsengine");
-    }
-
+    /** Reading aloud and the MP3 and radio player play along with other apps instead of taking the sound from them. */
+    public boolean mixWithOtherApps = false;
+    /** Old: the same, one for the voice and one for the player. Read once into mixWithOtherApps. */
     public boolean allowOtherMusic = false;
+    public boolean mp3MixWithOtherApps = false;
+    /** Internet radio added to the built-in list: stream or .m3u addresses, one a line. See StreamPlaylist. */
+    public String streamSources = "";
+    /** The name of the stream played last, for the player line after a restart. */
+    public String streamTitle;
+    /** The names of the stations played lately, the last first, a "title\turl" line each. See StreamPlaylist. */
+    @IgnoreHashCode public String streamRecent = "";
     public boolean isSystemThemeColor = false;
-    public String allOPDSLinks = OPDS_DEFAULT;
+    public String allOPDSLinks = opdsDefaults();
+    // The Sync tab was turned on for the account signed in now (UITab.showSyncTabOnce)
+    @IgnoreHashCode public boolean isSyncTabShownForSignIn = false;
     public boolean opdsLargeCovers = true;
     public boolean createBookNameFolder = false;
     public String readColors = READ_COLORS_DEAFAUL;
@@ -352,6 +442,12 @@ public class AppState {
     public int statusBarColorNight = Color.parseColor(TEXT_COLOR_NIGHT);
     @IgnoreHashCode public String statusBarColorDays = "#888888, #000000";
     @IgnoreHashCode public String statusBarColorNights = "#888888, #e2e2e2";
+    // Musician's mode: one colour for the tap zone lines, the speed bar and the bookmarks, for
+    // day and for night; 0 is the colour of the book's text, which they wore before
+    public int musicColorDay = 0;
+    public int musicColorNight = 0;
+    @IgnoreHashCode public String musicColorDays = "#000000, #888888, #1976D2";
+    @IgnoreHashCode public String musicColorNights = "#e2e2e2, #888888, #64B5F6";
     // public int tintColor =
     // Color.parseColor(STYLE_COLORS.get(STYLE_COLORS.size() - 2));
     public int userColor = Color.MAGENTA;
@@ -383,23 +479,23 @@ public class AppState {
 
     public boolean isPlayListVisible = true;
     public String playlistDefault = L_PLAYLIST_RECENT;
-    public boolean isConvertToMp3 = true;
     public boolean isShowPanelBookNameScrollMode = true;
     public boolean isShowPanelBookNameBookMode = false;
     public boolean isShowReadingProgress = true;
     public boolean isShowBottomSeekBar = true;
     public boolean isShowChaptersOnProgress = true;
     public boolean isShowSubChaptersOnProgress = true;
-    public int antiAliasLevel = 8;//0-8
+    // MuPDF is built with its 8-bit rasteriser alone (AA_BITS=8): any other level is not drawn
+    public int antiAliasLevel = 8;
     /**
-     * The engine a PDF is rendered, searched and read with: {@link #PDF_ENGINE_MUPDF} (the
-     * engine Librera has always used, and the default) or {@link #PDF_ENGINE_PDFIUM}, the default
-     * in the F-Droid flavour. It applies to
+     * The engine a PDF is rendered, searched and read with: {@link #PDF_ENGINE_PDFIUM}, the
+     * default, or {@link #PDF_ENGINE_MUPDF}. A default only reaches a fresh install: this is saved
+     * with the rest of the state, so whoever was on MuPDF stays there. It applies to
      * .pdf files only - every other format is MuPDF's - and is read by
      * {@link org.ebookdroid.BookType#getCodecContextByPath(String)} each time a document is
      * opened, so the covers and the books follow the setting from the next open on.
      */
-    public int pdfEngine = "fdroid".equals(LibreraBuildConfig.FLAVOR) ? PDF_ENGINE_PDFIUM : PDF_ENGINE_MUPDF;
+    public int pdfEngine = PDF_ENGINE_PDFIUM;
     /**
      * The engine a reflowable book is laid out, rendered and read with: {@link #EPUB_ENGINE_MUPDF}
      * (the default) or {@link #EPUB_ENGINE_FOLIATE}, which paginates it in a WebView with
@@ -427,7 +523,11 @@ public class AppState {
         if (!Engines.IS_MUPDF) {
             return PDF_ENGINE_PDFIUM;
         }
-        return Engines.IS_ENGINE_CHOICE ? pdfEngine : PDF_ENGINE_MUPDF;
+        final int[] test = Engines.TEST_ENGINES.get();
+        if (test != null && test[0] >= 0) {
+            return test[0];
+        }
+        return pdfEngine;
     }
 
     /**
@@ -438,7 +538,11 @@ public class AppState {
         if (!Engines.IS_MUPDF) {
             return EPUB_ENGINE_FOLIATE;
         }
-        return Engines.IS_ENGINE_CHOICE ? epubEngine : EPUB_ENGINE_MUPDF;
+        final int[] test = Engines.TEST_ENGINES.get();
+        if (test != null && test[1] >= 0) {
+            return test[1];
+        }
+        return epubEngine;
     }
     // n,
     // 25 - 25%
@@ -474,7 +578,6 @@ public class AppState {
     public boolean isEnableBCOptional1 = false;
 
     @IgnoreHashCode public boolean isShowContrastButton = false;
-    @IgnoreHashCode public boolean stopReadingOnCall = true;
     @IgnoreHashCode public int appBrightness = AUTO_BRIGTNESS;
     @IgnoreHashCode public int appBrightnessNight = AUTO_BRIGTNESS;
     public volatile int fastReadSpeed = 200;
@@ -482,9 +585,21 @@ public class AppState {
     public volatile int fastManyWords = 2;
     public volatile float ttsSpeed = 1.0f;
     public volatile float ttsPitch = 1.0f;
+    /** The TTS engine's package, or empty for the system default. See TTSEngine.getTTS. */
+    public String ttsEngine = "";
+    /** The language tag read in ("en-US"), or empty for the engine's default. */
+    public String ttsLanguage = "";
+    /** The engine's name for the voice read in, or empty for the language's default voice. */
+    public String ttsVoice = "";
     @IgnoreHashCode public boolean ttsReadBySentences = true;
+    @IgnoreHashCode public boolean ttsPauseAfterParagraph = false;
+    @IgnoreHashCode public boolean isTTSHighlightReading = true;
     @IgnoreHashCode public String ttsSentecesDivs = TTS_PUNCUATIONS;
     @IgnoreHashCode public boolean ttsTunnOnLastWord = false;
+    /** The book read aloud is recorded into WAV files instead of MP3. See TTSRecorder. */
+    @IgnoreHashCode public boolean ttsRecordWav = false;
+    /** The book read aloud is recorded into one file, each page added to its end, instead of a file per page. See TTSSingleFile. */
+    @IgnoreHashCode public boolean ttsRecordSingle = false;
     @IgnoreHashCode public boolean isEnalbeTTSReplacements = true;
     public boolean isReferenceMode = false;
     public boolean isShowPageNumbers = false;
@@ -502,8 +617,35 @@ public class AppState {
     @IgnoreHashCode public boolean isShowBookmarsPanelInScrollMode = false;
     @IgnoreHashCode public boolean isShowBookmarsPanelInBookMode = false;
     @IgnoreHashCode public boolean isShowRectangularTapZones = true;
-    @IgnoreHashCode public boolean isShowLastPageRed = true;
-    @IgnoreHashCode public boolean isShowLineDividing = true;
+    // Musician's tap zones where the user put them: the left one, then the right one, each as x, y,
+    // width and height in fractions of the space under the title bar; empty for where they start
+    @IgnoreHashCode public String musicTapZones = "";
+    // The same, kept apart for the screen turned on its side
+    @IgnoreHashCode public String musicTapZonesLandscape = "";
+    // Musician's own settings, behind the round button on its title row with the panels up:
+    // the size of its name button (and of the close button and page slider that take its
+    // height), one of MUSIC_BUTTON_*; whether the page slider stands beside it with the panels
+    // away; when the speed bar and tap zones are seen; how a tap zone is drawn
+    @IgnoreHashCode public int musicButtonSize = MUSIC_BUTTON_NORMAL;
+    @IgnoreHashCode public boolean isShowMusicSeekBar = true;
+    @IgnoreHashCode public boolean isShowMusicClose = true;
+    // A round "1" beside its name, with the panels away, that goes to page 1
+    @IgnoreHashCode public boolean isShowMusicPage1 = true;
+    // Whether the speed bar and the tap zones are seen while the music scrolls and while it is
+    // paused; tap zones seen in neither still turn the page
+    @IgnoreHashCode public boolean isShowMusicSpeedScrolling = true;
+    @IgnoreHashCode public boolean isShowMusicSpeedPaused = true;
+    @IgnoreHashCode public boolean isShowMusicTapZonesScrolling = true;
+    @IgnoreHashCode public boolean isShowMusicTapZonesPaused = true;
+    // Musician's button with the panels away while the music scrolls; out of sight it still
+    // brings the panels back. Paused it is always seen.
+    @IgnoreHashCode public boolean isShowMusicButtonScrolling = true;
+    @IgnoreHashCode public boolean isMusicTapZonesDotted = true;
+    // The width, in dp, of the dotted line round a tap zone and of the speed bar's lines
+    @IgnoreHashCode public int musicTapZoneLineWidth = 2;
+    @IgnoreHashCode public int musicSpeedLineWidth = 2;
+    @IgnoreHashCode public boolean isShowLastPageRed = false;
+    @IgnoreHashCode public boolean isShowLineDividing = false;
     @IgnoreHashCode public boolean isShowBookmarsPanelText = true;
     public String musicText = "Musician";
     public int cropTop = 0;
@@ -537,6 +679,15 @@ public class AppState {
     public String displayPath = AppProfile.DOWNLOADS_DIR.getPath();
 
     public float editLineWidth = 3;
+    // The pen draws a dotted line, in dashes of its own (StrokeDash)
+    public boolean editLineDashed = false;
+    // What the pen draws, one of DrawView.SHAPE_* or DrawPanel.NO_TOOL, and the colour it drew with last
+    public int editShape = 0;
+    // The tool stays picked after each drawing instead of being put down: a long press on it
+    public boolean isEditShapeLocked = false;
+    public String drawColor = DRAW_COLORS.get(0);
+    // The drawing panel docked at the foot of the book instead of standing in a window
+    public boolean isDrawPanelPinned = false;
     // A single tap opens the book in the mode it is set to - paged, as AppSP starts out -
     // rather than stopping to ask which mode to use. E-ink still starts on the chooser below.
     @IgnoreHashCode public boolean isRememberMode = true;
@@ -559,6 +710,10 @@ public class AppState {
     public int libraryMode = MODE_GRID;
     public int broseMode = MODE_LIST;
     public int recentMode = MODE_LIST;
+    // The Sync tab: how its books are shown, and in which order
+    public int syncMode = MODE_LIST;
+    public int syncSortBy = SYNC_SORT_DATE;
+    public boolean isSyncSortAsc = false;
     public int cloudMode = MODE_LIST_COMPACT;
     public int bookmarksMode = BOOKMARK_MODE_BY_DATE;
     public int starsMode = MODE_LIST_COMPACT;
@@ -590,7 +745,10 @@ public class AppState {
     public boolean isLineBreaksText = false;
     public boolean isLineTitleBoldText = false;
     public boolean isIgnoreAnnotatations = false;
+    /** Read only to carry an old choice over to {@link #annotationsSaveMode}. */
     @IgnoreHashCode public boolean isSaveAnnotatationsAutomatically = false;
+    /** Whether annotations drawn on a PDF are written into it on closing, asked about, or dropped. */
+    @IgnoreHashCode public int annotationsSaveMode = ANNOTATIONS_ASK;
     public boolean isShowWhatIsNewDialog = true;
     public boolean isShowCloseAppDialog = true;
     public boolean isFirstSurname = false;
@@ -601,25 +759,35 @@ public class AppState {
     public boolean isOLED = false;
     public int cutP = 50;
     public volatile int statusBarTextSizeAdv = Dips.isXLargeScreen() ? 16 : 14;
-    public volatile int statusBarTextSizeEasy = Dips.isXLargeScreen() ? 16 : 12;
+    public volatile int statusBarTextSizeEasy = Dips.isXLargeScreen() ? 16 : 14;
+    // Musician's mode has a title of its own size, bigger than scroll mode's
+    public volatile int statusBarTextSizeMusician = Dips.isXLargeScreen() ? 18 : 16;
     public volatile int progressLineHeight = Dips.isXLargeScreen() ? 8 : 4;
     public String versionNew = "";
     public boolean isCutRTL = Urls.isRtl();
     public boolean isRTLByDefault = Urls.isRtl();
     // perofrmance
     public int pagesInMemory = 3;
-    public float pageQuality = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? 1.6f : 1.4f;
+    // How large the paged view made its pages, once a setting; read now only for the zooms kept
+    // for books then - pages are made as large as the screen, and a zoom draws its part sharp
+    public float pageQuality = 1.0f;
+    // pageQuality brought down to the screen's size once, from the larger sizes it had before
+    public boolean isPageQualityScreen = false;
+    // The size pages were made at before that, for the zooms kept for books then
+    public float pageQualityBefore = 0;
     public int rotate = 0;
     public int rotateViewPager = 0;
     @IgnoreHashCode public int tapzoneSize = Dips.isXLargeScreen() ? 15 : 25;
     public transient int allocatedMemorySize = (int) MemoryUtils.RECOMENDED_MEMORY_SIZE;
     @IgnoreHashCode public boolean isScrollAnimation = true;
+    // Pages turned in the paged view as in a paper book: folded over by the corner. The default
+    // effect (across the page); not on e-ink, nor with accessibility, as the slide is not
+    @IgnoreHashCode public boolean isBookPageCurl = true;
     @IgnoreHashCode public boolean isEnableVerticalSwipe = true;
     @IgnoreHashCode public boolean isEnableHorizontalSwipe = true;
     @IgnoreHashCode public boolean isSwipeGestureReverse = false;
     public boolean isCustomizeBgAndColors = false;
     @IgnoreHashCode public boolean isVibration = true;
-    public boolean isExperimental = false;
     @IgnoreHashCode public boolean isLockPDF = false;
     @IgnoreHashCode public boolean isCropPDF = false;
     public boolean selectingByLetters = Arrays.asList("ja", "zh", "ko", "vi")
@@ -687,11 +855,12 @@ public class AppState {
     public boolean isShowFavPlaylist = true;
     public boolean isShowFavFolders = true;
     public boolean isShowFavBooks = true;
-    public boolean isShowSyncBooks = true;
+    public boolean isShowSyncBooks = false; // The Sync tab shows them now
     public boolean isShowTestBooks = false;
     public boolean isShowDiscardedBooks = true;
     @IgnoreHashCode public int sortBookmarksOrder = BOOKMARK_SORT_PAGE_ASC;
     public boolean isEnableTextReplacement = false;
+    @IgnoreHashCode public boolean isSearchPageRange = false;
     public long textReplacementHash = 0;
     public boolean isShowSeriesNumberInTitle = true;
     public boolean enableImageScale = true;
@@ -752,7 +921,9 @@ public class AppState {
             isRememberMode = false;
             isReverseKeys = true;
             isScrollAnimation = false;
+            isBookPageCurl = false;
             tintThemeColor = Color.BLACK;
+            transparencyUI = 255;
             bolderTextOnImage = true;
             isEnableBCOptional1 = true;
             brigtnessImage = -50;
@@ -779,6 +950,37 @@ public class AppState {
             colorNigthBg = AppState.COLOR_BLACK;
             colorNigthForeground = AppState.COLOR_NIGHT_FG;
        // }
+        // E-paper: plain white pages, no paper picture
+        if (Dips.isEInk()) {
+            isUseBGImageDay = false;
+            colorDayBg = AppState.COLOR_WHITE;
+            colorDayText = AppState.COLOR_BLACK;
+        }
+    }
+
+    /** Every setting in musician's mode's own settings back as it is on a first start. */
+    public void musicianDefaults(Context a) {
+        musicText = a.getString(R.string.musician);
+        musicButtonSize = MUSIC_BUTTON_NORMAL;
+        isShowMusicSeekBar = true;
+        isShowMusicClose = true;
+        isShowMusicPage1 = true;
+        isShowBookmarsPanelInMusicMode = true;
+        musicColorDay = 0;
+        musicColorNight = 0;
+        isMusicTapZonesDotted = true;
+        isShowMusicSpeedScrolling = true;
+        isShowMusicSpeedPaused = true;
+        isShowMusicTapZonesScrolling = true;
+        isShowMusicTapZonesPaused = true;
+        isShowMusicButtonScrolling = true;
+        isShowRectangularTapZones = true;
+        musicSpeedLineWidth = 2;
+        musicTapZoneLineWidth = 2;
+        musicTapZones = "";
+        musicTapZonesLandscape = "";
+        isShowLastPageRed = false;
+        isShowLineDividing = false;
     }
 
     public void accessibilityDefaults() {
@@ -787,6 +989,7 @@ public class AppState {
         AppState.get().tapPositionTop = true;
         BookCSS.get().appFontScale = 1.1f;
         AppState.get().isScrollAnimation = false;
+        AppState.get().isBookPageCurl = false;
         AppSP.get().isFirstTimeVertical = false;
         AppSP.get().isFirstTimeHorizontal = false;
         AppState.get().tabsOrder9 = com.foobnix.model.AppState.get().tabsOrder9.replace(UITab.PrefFragment.index + "#0",
@@ -836,7 +1039,33 @@ public class AppState {
         }
 
         IO.readObj(AppProfile.syncState, instance);
+        // The night colour that was green on black looked the same as the black one on a PDF,
+        // where only the page colour is taken: it gives way to the sepia one
+        if (instance.readColors != null && instance.readColors.contains(OLD_NIGHT_GREEN)) {
+            instance.readColors = instance.readColors.replace(OLD_NIGHT_GREEN, "B,#2b2620,#d8c7a3,1;");
+        }
+        migrateAnnotationsSave(instance);
+        migrateMixWithOtherApps(instance);
     }
+
+    /** Two settings, for the voice and for the player, now one for both: on if either was. */
+    private static void migrateMixWithOtherApps(AppState state) {
+        if (state.allowOtherMusic || state.mp3MixWithOtherApps) {
+            state.mixWithOtherApps = true;
+            state.allowOtherMusic = false;
+            state.mp3MixWithOtherApps = false;
+        }
+    }
+
+    /** The yes or no of saving annotations automatically, now one of three choices. */
+    private static void migrateAnnotationsSave(AppState state) {
+        if (state.isSaveAnnotatationsAutomatically) {
+            state.annotationsSaveMode = ANNOTATIONS_SAVE_AUTO;
+            state.isSaveAnnotatationsAutomatically = false;
+        }
+    }
+
+    private static final String OLD_NIGHT_GREEN = "B,#000000,#8cffb5,1;";
 
     public void save(final Context a) {
         LOG.d("AppState-save");

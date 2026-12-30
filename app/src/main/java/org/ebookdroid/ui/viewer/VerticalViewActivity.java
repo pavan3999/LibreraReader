@@ -15,6 +15,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.KeyEvent;
+import android.view.View;
 import android.view.MotionEvent;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
@@ -24,17 +25,22 @@ import com.foobnix.android.utils.Intents;
 import com.foobnix.android.utils.Keyboards;
 import com.foobnix.android.utils.LOG;
 import com.foobnix.drive.GFile;
+import com.foobnix.drive.OpenBookSync;
 import com.foobnix.model.AppBook;
 import com.foobnix.model.AppProfile;
 import com.foobnix.model.AppSP;
 import com.foobnix.model.AppState;
+import com.foobnix.pdf.info.TintUtil;
 import com.foobnix.pdf.info.Android6;
 import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.pdf.info.PasswordDialog;
 import com.foobnix.pdf.info.R;
+import com.foobnix.pdf.info.TempBook;
 import com.foobnix.pdf.info.model.BookCSS;
 import com.foobnix.pdf.info.view.BrightnessHelper;
+import com.foobnix.pdf.info.view.LandscapeSplit;
 import com.foobnix.pdf.info.wrapper.DocumentController;
+import com.foobnix.pdf.info.wrapper.DocumentWrapperUI;
 import com.foobnix.pdf.search.activity.HorizontalViewActivity;
 import com.foobnix.pdf.search.activity.ViewBinder;
 import com.foobnix.pdf.search.view.CloseAppDialog;
@@ -43,12 +49,29 @@ import com.foobnix.tts.TTSNotification;
 import com.foobnix.ui2.FileMetaCore;
 import com.foobnix.ui2.MainTabs2;
 import com.foobnix.ui2.MyContextWrapper;
+import com.foobnix.ui2.ReaderRemote;
 
 import org.ebookdroid.common.settings.SettingsManager;
+import org.ebookdroid.core.DecodeService;
 import org.ebookdroid.ui.viewer.viewers.PdfSurfaceView;
 import org.emdev.ui.AbstractActionActivity;
 
-public class VerticalViewActivity extends AbstractActionActivity<VerticalViewActivity, ViewerActivityController> {
+public class VerticalViewActivity extends AbstractActionActivity<VerticalViewActivity, ViewerActivityController>
+        implements OpenBookSync.Host {
+
+    /** The open book kept in step with the other devices it is read on. */
+    private final OpenBookSync openBookSync = new OpenBookSync(this, () -> {
+        try {
+            return getController() == null ? null : getController().getListener();
+        } catch (Exception e) {
+            return null;
+        }
+    });
+
+    @Override public OpenBookSync getOpenBookSync() {
+        return openBookSync;
+    }
+
     public static final DisplayMetrics DM = new DisplayMetrics();
 
     IView view;
@@ -92,6 +115,7 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
     }
 
     private Handler handler;
+    private String tempBook;
 
     /**
      * Called when the activity is first created.
@@ -99,7 +123,16 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
 
     @Override
     public void onCreate(final Bundle savedInstanceState) {
+        // Started again with no book, as after the app went down: nothing to show
+        if (getIntent() == null || getIntent().getData() == null) {
+            super.onCreate(savedInstanceState);
+            finish();
+            return;
+        }
         finishOtherViewer(this, HorizontalViewActivity.class);
+        // Another app's book: its copy stays while a reader has it open
+        tempBook = getIntent().getData().getPath();
+        TempBook.readerOpened(tempBook);
         DocumentController.doRotation(this);
         DocumentController.doContextMenu(this);
 
@@ -141,6 +174,7 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
         } else {
             setTheme(R.style.StyledIndicatorsBlack);
         }
+        TintUtil.applyInkTheme(this);
         super.onCreate(savedInstanceState);
 
         //FirebaseAnalytics.getInstance(this);
@@ -200,12 +234,14 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
     @Override
     protected void onResume() {
         super.onResume();
+        TempHolder.isReaderOnScreen = true;
         DocumentController.doRotation(this);
 
         if (AppState.get().fullScreenMode == AppState.FULL_SCREEN_FULLSCREEN) {
             Keyboards.hideNavigation(this);
         }
         getController().onResume();
+        openBookSync.onResume();
         if (handler != null) {
             handler.removeCallbacks(closeRunnable);
         }
@@ -249,6 +285,7 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
     @Override
     protected void onPause() {
         super.onPause();
+        TempHolder.isReaderOnScreen = false;
         LOG.d("onPause", this.getClass());
         getController().onPause();
         try {
@@ -265,6 +302,7 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
         if (handler != null) {
           //  handler.postDelayed(closeRunnable, AppState.APP_CLOSE_AUTOMATIC);
         }
+        openBookSync.onPause();
         GFile.runSyncService(this);
 
     }
@@ -273,8 +311,13 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
     protected void onStart() {
         super.onStart();
         // Analytics.onStart(this);
+        stopped = false;
         try {
             getController().getDocumentModel().decodeService.restore();
+            if (pagesReleased) {
+                pagesReleased = false;
+                getController().getDocumentController().updateMemorySettings();
+            }
         } catch (Exception e) {
             LOG.e(e);
         }
@@ -289,12 +332,29 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
     @Override
     protected void onStop() {
         try {
+            // Google Play counts the bitmaps of a process in the background. The page on screen
+            // stays, so coming back from a dictionary does not show it being drawn again.
+            getController().getDocumentController().recycleHiddenPages();
+            final DecodeService service = getController().getDocumentModel().decodeService;
+            stopped = true;
+            // Closing a page waits for the one being drawn, which can take many seconds: on the
+            // main thread that froze the app as it left the screen (ANR in onStop, 10.2.51)
+            new Thread(() -> {
+                if (stopped) {
+                    service.releasePages();
+                }
+            }, "@T ReleasePages").start();
+            pagesReleased = true;
             getController().getDocumentModel().decodeService.shutdown();
         } catch (Exception e) {
             LOG.e(e);
         }
         super.onStop();
     }
+
+    private boolean pagesReleased;
+    /** Whether the reader is off the screen: back on it before its pages were closed, they stay. */
+    private volatile boolean stopped;
 
     Runnable closeRunnable = new Runnable() {
 
@@ -309,6 +369,8 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        TempBook.readerClosed(tempBook);
+        tempBook = null;
         if (handler != null) {
             handler.removeCallbacksAndMessages(null);
         }
@@ -322,6 +384,12 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
     @Override
     public void onConfigurationChanged(final Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        // The bottom panel's rows side by side on its side, one above the other upright
+        LandscapeSplit.footer(this);
+        // The reading controls are always there on its side, upright only while speech runs
+        if (getController() != null && getController().getWrapperControlls() != null) {
+            getController().getWrapperControlls().showTtsControls();
+        }
         TempHolder.isActiveSpeedRead.set(false);
         if (isInitPosition == null) {
             return;
@@ -451,6 +519,68 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
     }
 
     private volatile boolean isMyKey = false;
+    private ReaderRemote remote;
+
+    /** The remote's keys in this reader: see ReaderRemote. Made once the panels are there. */
+    private ReaderRemote remote() {
+        if (remote != null) {
+            return remote;
+        }
+        final DocumentWrapperUI ui = getController() == null ? null : getController().getWrapperControlls();
+        View page = findViewById(R.id.parentParent);
+        if (ui == null || page == null) {
+            return null;
+        }
+        remote = new ReaderRemote(this, page,
+                new View[]{findViewById(R.id.titleBar), findViewById(R.id.menuLayout)},
+                new View[]{findViewById(R.id.bottomBar)},
+                new ReaderRemote.Host() {
+                    @Override
+                    public boolean arePanelsShown() {
+                        return AppState.get().isEditMode;
+                    }
+
+                    @Override
+                    public void togglePanels() {
+                        ui.doShowHideWrapperControlls();
+                    }
+
+                    // UP and DOWN scroll this reader, as they always have
+                    @Override
+                    public boolean nextPage() {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean prevPage() {
+                        return false;
+                    }
+                });
+        page.getViewTreeObserver().addOnTouchModeChangeListener(inTouchMode -> {
+            if (!inTouchMode && remote != null) {
+                remote.focusPage();
+            }
+        });
+        return remote;
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        View anchor = findViewById(R.id.anchor);
+        if (ReaderRemote.keepFocusIn(anchor, event)) {
+            return true;
+        }
+        ReaderRemote r = remote();
+        if (r != null && (anchor == null || anchor.getVisibility() != View.VISIBLE) && r.dispatchKeyEvent(event)) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private static boolean isArrow(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                || keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN;
+    }
 
     @Override
     public boolean onKeyUp(final int keyCode, final KeyEvent event) {
@@ -471,6 +601,11 @@ public class VerticalViewActivity extends AbstractActionActivity<VerticalViewAct
     public boolean onKeyDown(final int keyCode, final KeyEvent event) {
         LOG.d("onKeyDown");
         isMyKey = false;
+        // Focus on a panel's button or in a dialog: the arrows move it there, they turn no page
+        ReaderRemote r = remote();
+        if (isArrow(keyCode) && r != null && !r.isPageFocused()) {
+            return super.onKeyDown(keyCode, event);
+        }
         int repeatCount = event.getRepeatCount();
         if (repeatCount >= 1 && repeatCount < DocumentController.REPEAT_SKIP_AMOUNT) {
             isMyKey = true;

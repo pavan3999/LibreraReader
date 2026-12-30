@@ -34,6 +34,14 @@ import java.util.List;
  */
 public class FoliatePage extends AbstractCodecPage {
 
+    /** How many times a page with text on it that drew as nothing is drawn again. */
+    private static final int BLANK_REDRAWS = 10;
+    /**
+     * Fewer for a page whose only content is a picture: the cover took two, and a picture that is
+     * itself blank - white on a white page - must not hold the page up for all of them.
+     */
+    private static final int IMAGE_REDRAWS = 4;
+
     private final FoliateDocument document;
 
     /** 0-based, as the page model counts pages. */
@@ -196,14 +204,26 @@ public class FoliatePage extends AbstractCodecPage {
             // throttling that leaves the count reading 0, so the pages that most needed redrawing
             // were exactly the ones that never got it - a whole grid of thumbnails came back
             // blank. A genuinely blank page now pays for one extra draw and is still blank.
-            if (drawn != null && isBlank(drawn)) {
+            //
+            // A count above 0 is proof the other way, though: there is text here, it just has not
+            // reached the WebView's last frame, as with a book reopened while the window is still
+            // changing. Such a page goes on being redrawn, or the empty bitmap is what stays. So
+            // does a page with a picture on it: a cover has no words, and its picture reaches the
+            // frames a few draws after the page is laid out - two more, for a large JPEG.
+            for (int i = 0; i < BLANK_REDRAWS && drawn != null && isBlank(drawn)
+                    && (i == 0 || document.getPositionedChars() > 0 || (i < IMAGE_REDRAWS && renderer.getRedrawImages() > 0)); i++) {
                 LOG.d("FOLIATE! page drew blank, once more", pageNumber,
-                        document.getPositionedChars());
+                        document.getPositionedChars(), i);
                 final Bitmap again = renderer.redraw(width, height);
-                if (again != null) {
-                    drawn.recycle();
-                    drawn = again;
+                if (again == null) {
+                    break;
                 }
+                drawn.recycle();
+                drawn = again;
+            }
+            if (drawn != null && isBlank(drawn)
+                    && (document.getPositionedChars() > 0 || renderer.getRedrawImages() > 0)) {
+                LOG.d("FOLIATE! page still blank", pageNumber, document.getPositionedChars());
             }
             bitmap = drawn;
         }
@@ -279,12 +299,19 @@ public class FoliatePage extends AbstractCodecPage {
         if (recycled || renderer == null || !renderer.isUsable()) {
             return new TextWord[0][0];
         }
-        final String json;
-        synchronized (document) {
-            if (!document.position(pageNumber)) {
+        // Read ahead for TTS, these need no WebView - which in the background may not answer
+        String json = document.readAheadWords(pageNumber);
+        if (json == null) {
+            if (!FoliateRenderer.canWait()) {
+                // The lock may be held by a call that is waiting for this very thread
                 return new TextWord[0][0];
             }
-            json = renderer.words();
+            synchronized (document) {
+                if (!document.position(pageNumber)) {
+                    return new TextWord[0][0];
+                }
+                json = renderer.words();
+            }
         }
         if (json == null) {
             return new TextWord[0][0];
@@ -397,12 +424,17 @@ public class FoliatePage extends AbstractCodecPage {
         if (recycled || renderer == null || !renderer.isUsable()) {
             return "";
         }
-        final String json;
-        synchronized (document) {
-            if (!document.position(pageNumber)) {
+        String json = document.readAheadText(pageNumber);
+        if (json == null) {
+            if (!FoliateRenderer.canWait()) {
                 return "";
             }
-            json = renderer.text();
+            synchronized (document) {
+                if (!document.position(pageNumber)) {
+                    return "";
+                }
+                json = renderer.text();
+            }
         }
         if (json == null) {
             return "";

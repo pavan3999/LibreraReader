@@ -12,7 +12,6 @@ import android.os.Environment;
 import android.os.StrictMode;
 import android.util.Log;
 
-import androidx.annotation.NonNull;
 import androidx.work.Configuration;
 import androidx.work.WorkManager;
 
@@ -26,12 +25,9 @@ import com.foobnix.pdf.info.AppsConfig;
 import com.foobnix.pdf.info.IMG;
 import com.foobnix.pdf.info.Prefs;
 import com.foobnix.pdf.info.TintUtil;
+import com.foobnix.sys.CoverRenderService;
 import com.foobnix.sys.TempHolder;
 import com.foobnix.tts.TTSNotification;
-import com.google.android.gms.ads.MobileAds;
-import com.google.android.gms.ads.RequestConfiguration;
-import com.google.android.gms.ads.initialization.InitializationStatus;
-import com.google.android.gms.ads.initialization.OnInitializationCompleteListener;
 
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -108,7 +104,13 @@ public class LibreraApp extends Application {
 
         // The DjVu render service's process draws pages for another app and nothing else:
         // it needs none of the reader, and must not cancel or prune the reader's work.
-        if (isDjvuRenderProcess()) {
+        if (isProcess(":djvu")) {
+            return;
+        }
+        // The cover process draws covers and nothing else, see CoverRenderService
+        if (isProcess(":covers")) {
+            AppsConfig.init(this);
+            CoverRenderService.initProcess(this);
             return;
         }
         if (!WorkManager.isInitialized()) {
@@ -126,61 +128,7 @@ public class LibreraApp extends Application {
         Dips.init(this);
         Prefs.get().init(this);
 
-        try {
-            if (AppsConfig.isShowAdsInApp(this)) {
-                LOG.d("ADS1", "MobileAds.initialize");
-
-//                AdSettings.addTestDevice("e13a44ef-2006-41e0-8597-ed1afcc727b6");
-//                if (!AudienceNetworkAds.isInitialized(context)) {
-//                    if(AppsConfig.IS_LOG) {
-//                        AdSettings.turnOnSDKDebugger(context);
-//                    }
-//
-//                    AudienceNetworkAds
-//                            .buildInitSettings(context)
-//                            .withInitListener(initResult -> LOG.d("FBads",initResult,initResult.getMessage()))
-//                            .initialize();
-//                }
-//                AdSettings.addTestDevice("e13a44ef-2006-41e0-8597-ed1afcc727b6");
-
-                MobileAds.initialize(this, new OnInitializationCompleteListener() {
-                    @Override
-                    public void onInitializationComplete(
-                            @NonNull
-                            InitializationStatus initializationStatus) {
-                        LOG.d("ads-complete");
-                    }
-                });
-//                new Thread(){
-//                    @Override public void run() {
-//                        try {
-//                            LOG.d("AppsConfig", "getAdvertisingIdInfo",
-//                                    AdvertisingIdClient.getAdvertisingIdInfo(LibreraApp.this));
-//                            LOG.d("AppsConfig", "getAdvertisingIdInfo-debug",
-//                                    AdvertisingIdClient.getIsAdIdFakeForDebugLogging(LibreraApp.this));
-//                        }catch (Exception e){
-//                            LOG.e(e);
-//                        }
-//                    }
-//                }.start();
-
-
-
-
-                LOG.d("AppsConfig.IS_TEST_DEVICE", AppsConfig.IS_TEST_DEVICE);
-                if (AppsConfig.IS_TEST_DEVICE) {
-                    RequestConfiguration
-                            configuration =
-                            new RequestConfiguration.Builder().setTestDeviceIds(AppsConfig.testDevices).build();
-                    MobileAds.setRequestConfiguration(configuration);
-
-                    //AdSettings.addTestDevice("be454c77-6dd2-4931-933c-d279f5da225d");
-                    //AdSettings.addTestDevice("72a461e0-9268-4d1f-80f4-f9b45a692124");
-                }
-            }
-        } catch (Exception e) {
-            LOG.e(e);
-        }
+        ADS.start(this);
 
         Log.d("Build", "Build.TestDeviceID :" + ADS.getByTestID(this));
         Log.d("Build", "Build.MODEL :" + Build.MODEL);
@@ -204,8 +152,6 @@ public class LibreraApp extends Application {
 
         LOG.d("Build.Context", "Context.getFilesDir()", getFilesDir());
         LOG.d("Build.Context", "Context.getCacheDir()", getCacheDir());
-        LOG.d("Build.Context", "Context.getExternalCacheDir", getExternalCacheDir());
-        LOG.d("Build.Context", "Context.getExternalFilesDir(null)", getExternalFilesDir(null));
         LOG.d("Build.Context", "Environment.getExternalStorageDirectory()", Environment.getExternalStorageDirectory());
         LOG.d("Build.Height", Dips.screenHeight());
 
@@ -242,7 +188,7 @@ public class LibreraApp extends Application {
 
 
 
-    private static boolean isDjvuRenderProcess() {
+    private static boolean isProcess(final String suffix) {
         String name = null;
         if (Build.VERSION.SDK_INT >= 28) {
             name = Application.getProcessName();
@@ -261,7 +207,7 @@ public class LibreraApp extends Application {
                 LOG.e(e);
             }
         }
-        return name != null && name.endsWith(":djvu");
+        return name != null && name.endsWith(suffix);
     }
 
     @Override
@@ -278,7 +224,7 @@ public class LibreraApp extends Application {
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         LOG.d("onTrimMemory", level);
-        IMG.clearMemoryCache();
+        IMG.releaseMemory();
         TempHolder.get().loadingCancelled.set(true);
     }
 

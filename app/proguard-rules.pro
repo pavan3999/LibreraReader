@@ -66,12 +66,8 @@
     public static <fields>;
 }
 
-# Created with Class.newInstance(): document codecs (org.ebookdroid.BookType)
-# and StarView metafile actions (at.stefl.svm.enumeration.ActionType).
+# Created with Class.newInstance(): document codecs (org.ebookdroid.BookType).
 -keepclassmembers class * implements org.ebookdroid.core.codec.CodecContext {
-    <init>();
-}
--keepclassmembers class * extends at.stefl.svm.object.action.SVMAction {
     <init>();
 }
 
@@ -94,6 +90,11 @@
 # resolve on older systems: NoClassDefFoundError at register() and a crash on launch.
 -keepnames class androidx.** extends android.app.Activity
 -keepnames class androidx.fragment.app.Fragment
+
+# A saved instance state is a Parcel that names each Parcelable by its class name, and the
+# system keeps it across an app update. Renamed (FragmentManagerState -> pl0), the new build
+# cannot find the old name: BadParcelableException in MainTabs2/HorizontalViewActivity.onCreate.
+-keepnames class * implements android.os.Parcelable
 
 # PdfiumAndroidKt (the second PDF engine) ships no consumer rules of its own. Its native code
 # constructs Size, PageAttributes, Link, Bookmark, Meta and WordRangeRect by name and calls back

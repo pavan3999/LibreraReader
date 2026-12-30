@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 
-# The whole release, built on one MuPDF: ./all-release.sh 1.28.5
-# (or through all-release-1.23.7.sh / all-release-1.28.5.sh). The MuPDF version goes into the
-# names of the APKs, bundles, mappings and native symbols, so both releases sit side by side.
-MUPDF=$1
-if [ -z "$MUPDF" ] || [ ! -f "./link_to_mupdf_$MUPDF.sh" ]; then
+# How long the whole script took, from here to the end: printed when it ends, also when it stops
+# on an error (the exit status is kept)
+SCRIPT_START=$(date +%s)
+echo "Started: $(date '+%H:%M:%S')"
+print_build_time() {
+  local STATUS=$? ELAPSED=$(( $(date +%s) - SCRIPT_START ))
+  printf "Finished: %s, took %dm %02ds%s\n" "$(date '+%H:%M:%S')" $((ELAPSED / 60)) $((ELAPSED % 60)) \
+    "$([ $STATUS -ne 0 ] && echo " (FAILED, exit $STATUS)")"
+}
+trap print_build_time EXIT
+
+# The whole release, built on the MuPDF there is a link script for: ./all-release.sh 1.28.5
+# (or through all-release-1.28.5.sh). The MuPDF version is written beside the builds.
+MUPDF=${1:-1.28.5}
+if [ ! -f "./link_to_mupdf_$MUPDF.sh" ]; then
   echo "Usage: $0 <mupdf version>, one of:" $(ls link_to_mupdf_*.sh | sed 's/link_to_mupdf_//; s/\.sh//')
   exit 1
 fi
@@ -13,6 +23,18 @@ fi
 #git pull
 
 ./fonts.sh || exit 1
+
+# A Gradle home of its own, so this build runs at the same time as the builds of other apps
+# (LibreraX) without sharing their daemons, caches or locks: ./gradlew -stop at the end only
+# stops the daemons of this home. The settings (signing keys, librera_* folders) stay in the
+# global ~/.gradle/gradle.properties, linked into it. The first build downloads Gradle and the
+# dependencies into it once.
+export GRADLE_USER_HOME="$HOME/.gradle-librerareader"
+mkdir -p "$GRADLE_USER_HOME" || exit 1
+if [ ! -e "$GRADLE_USER_HOME/gradle.properties" ]; then
+  ln -s "$HOME/.gradle/gradle.properties" "$GRADLE_USER_HOME/gradle.properties" || exit 1
+fi
+echo "Gradle home: $GRADLE_USER_HOME"
 
 #/usr/libexec/java_home -V
 if [ "$(uname)" == "Darwin" ]; then
@@ -28,30 +50,56 @@ fi
 
 cd ../
 
-#./gradlew clean incVersion
-./gradlew clean || exit 1
-./gradlew updateFDroid || exit 1
+# One gradle run at a time, and nothing is built until the raised version is on disk.
+CODE_BEFORE=$(sed -n 's/^appCodeNumber=//p' app/gradle.properties | tr -d ' \r')
+
+./gradlew --no-build-cache clean || exit 1
+./gradlew --no-build-cache incVersion || exit 1
+./gradlew --no-build-cache updateFDroid || exit 1
+
+CODE_AFTER=$(sed -n 's/^appCodeNumber=//p' app/gradle.properties | tr -d ' \r')
+if [ -z "$CODE_AFTER" ] || [ "$CODE_AFTER" = "$CODE_BEFORE" ]; then
+  echo "ERROR: incVersion left appCodeNumber at $CODE_BEFORE"
+  exit 1
+fi
+echo "Version raised: $CODE_BEFORE -> $CODE_AFTER"
+
+# updateFDroid writes the raised version into app/build.gradle as the F-Droid one as well. The
+# flavours are built in one gradle run, and an "Fdroid" task in it gives every APK of the run the
+# F-Droid version, so the two must be the same.
+FDROID_CODE=$(sed -n 's/^ *FDroidCodeNumber = //p' app/build.gradle | tr -d ' \r')
+FDROID_VERSION=$(sed -n 's/^ *FDroidVersionNumber = "\(.*\)"/\1/p' app/build.gradle | tr -d '\r')
+APP_VERSION=$(sed -n 's/^appVersionNumberBase=//p' app/gradle.properties | tr -d ' \r').$(sed -n 's/^appVersionNumberIndex=//p' app/gradle.properties | tr -d ' \r')
+if [ "$FDROID_CODE" != "$CODE_AFTER" ] || [ "$FDROID_VERSION" != "$APP_VERSION" ]; then
+  echo "ERROR: F-Droid version $FDROID_VERSION ($FDROID_CODE) is not $APP_VERSION ($CODE_AFTER)"
+  exit 1
+fi
 
 #./gradlew assemblePdf_v2Release bundlePdf_v2Release
 #./gradlew assembleEbookaRelease bundleEbookaRelease
 
 
-./gradlew assembleLibreraRelease -Pmupdf=$MUPDF || exit 1
-./gradlew assemblePdf_v2Release -Pmupdf=$MUPDF || exit 1
-./gradlew assembleEbookaRelease -Pmupdf=$MUPDF || exit 1
-./gradlew assemblePdf_classicRelease -Pmupdf=$MUPDF || exit 1
-./gradlew assembleTts_readerRelease -Pmupdf=$MUPDF || exit 1
-./gradlew assembleEpub_readerRelease -Pmupdf=$MUPDF || exit 1
-./gradlew assembleProRelease -Pmupdf=$MUPDF || exit 1
-./gradlew assembleTts_readerRelease -Pmupdf=$MUPDF || exit 1
-./gradlew assembleEpub_readerRelease -Pmupdf=$MUPDF || exit 1
-./gradlew assembleFdroidRelease -Pmupdf=$MUPDF || exit 1
+# Every flavour in one gradle run, so the project is configured once, not once per APK. The
+# F-Droid flavours can share it: updateFDroid gave them the same version as the others (checked
+# above), and an "Fdroid" task in a run gives every APK of it the F-Droid version.
+./gradlew --no-build-cache \
+  assembleLibreraRelease \
+  assemblePdf_v2Release \
+  assembleEbookaRelease \
+  assemblePdf_classicRelease \
+  assembleTts_readerRelease \
+  assembleEpub_readerRelease \
+  assembleProRelease \
+  assembleProWRelease \
+  assembleFdroidRelease \
+  assembleFdroidWRelease \
+  -Pmupdf=$MUPDF || exit 1
 
-./gradlew assembleFdroidJSRelease -Pmupdf=$MUPDF || exit 1
-./gradlew assembleProJSRelease -Pmupdf=$MUPDF || exit 1
 
-
-./gradlew copyApks -Prelease -Pmupdf=$MUPDF || exit 1
+./gradlew --no-build-cache copyApks -Prelease -Pmupdf=$MUPDF || exit 1
+# Crash reports on Play stay obfuscated for an app uploaded as APKs: Play gets the R8 mapping only
+# inside an .aab. For each app uploaded as APKs, upload "<app>-mapping.txt" from the release folder
+# in Play Console > App bundle explorer > the version > Downloads > ReTrace mapping file.
 ./gradlew -stop
 
 # Native debug symbols for Play Console crash reports (App bundle explorer > Downloads > Assets):
@@ -102,4 +150,4 @@ rm -rf "$SYMBOLS"
 # Native debug end
 
 cd Builder
-./remove_all.sh
+#./remove_all.sh

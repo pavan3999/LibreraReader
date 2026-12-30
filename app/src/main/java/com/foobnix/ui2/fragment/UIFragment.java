@@ -5,18 +5,30 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
+import android.graphics.Color;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.DrawableContainer;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.ColorDrawable;
 import android.widget.TextView;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.ViewTreeObserver.OnGlobalLayoutListener;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 
+import androidx.core.graphics.drawable.RoundedBitmapDrawable;
+import androidx.core.graphics.drawable.RoundedBitmapDrawableFactory;
 import androidx.core.util.Pair;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -30,12 +42,12 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
 import com.bumptech.glide.Glide;
 import com.foobnix.LibreraApp;
-import com.foobnix.android.utils.Apps;
 import com.foobnix.android.utils.Dips;
 import com.foobnix.android.utils.LOG;
 import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.android.utils.JsonDB;
 import com.foobnix.android.utils.Views;
+import com.foobnix.librerax.LibreraX;
 import com.foobnix.model.AppState;
 import com.foobnix.pdf.SlidingTabLayout;
 import com.foobnix.pdf.info.Android6;
@@ -57,9 +69,11 @@ import com.foobnix.ui2.MainTabs2;
 import com.foobnix.ui2.adapter.AuthorsAdapter2;
 import com.foobnix.ui2.adapter.DefaultListeners;
 import com.foobnix.ui2.adapter.FileMetaAdapter;
+import com.foobnix.ui2.adapter.SafeGridLayoutManager;
 import com.foobnix.ui2.fast.FastScrollRecyclerView;
 import com.foobnix.ui2.fast.FastScrollStateChangeListener;
 
+import org.ebookdroid.common.settings.books.SharedBooks;
 import org.greenrobot.eventbus.EventBus;
 import org.greenrobot.eventbus.Subscribe;
 import org.greenrobot.eventbus.ThreadMode;
@@ -112,6 +126,11 @@ public abstract class UIFragment<T> extends Fragment {
     @Override
     public void onViewCreated(View view, Bundle savedInstanceState) {
         super.onViewCreated(view, savedInstanceState);
+        keepFocusOffPage(view);
+        // Asked for in onCreateView, before there was a view, or while the old view was gone
+        if (populateAgain) {
+            populate(populateAgainQuietly);
+        }
 
         //TxtUtils.updateAllLinks(view);
         if (AppState.get().appTheme == AppState.THEME_INK) {
@@ -176,7 +195,38 @@ public abstract class UIFragment<T> extends Fragment {
         if (onLibrera != null) {
             onLibrera.setOnClickListener(v -> LibreraSafSync.startPick(getActivity()));
         }
+        View onMigrate = layoutOnGrant.findViewById(R.id.onGrantMigrateButton);
+        if (onMigrate != null) {
+            onMigrate.setOnClickListener(v -> LibreraX.migrate(getActivity()));
+        }
+        View onMigrateClose = layoutOnGrant.findViewById(R.id.onGrantMigrateClose);
+        if (onMigrateClose != null) {
+            onMigrateClose.setOnClickListener(v -> closeMigrateNotice());
+        }
+        ImageView migrateIcon = layoutOnGrant.findViewById(R.id.onGrantMigrateIcon);
+        if (migrateIcon != null) {
+            // At the size it is shown: the icon is 512 pixels, and every page has the notice
+            final int size = Math.max(1, migrateIcon.getLayoutParams().width);
+            final Bitmap full = BitmapFactory.decodeResource(getResources(), R.drawable.icon_librerax);
+            final Bitmap icon = Bitmap.createScaledBitmap(full, size, size, true);
+            if (icon != full) {
+                full.recycle();
+            }
+            RoundedBitmapDrawable round = RoundedBitmapDrawableFactory.create(getResources(), icon);
+            round.setCircular(true);
+            migrateIcon.setImageDrawable(round);
+        }
         updateOnGrantPanel();
+    }
+
+    /** Closed on every page at once: the library and the folders each carry the notice. */
+    private void closeMigrateNotice() {
+        LibreraX.migrateNoticeClosed = true;
+        if (getActivity() instanceof MainTabs2) {
+            ((MainTabs2) getActivity()).updateOnGrantPanels();
+        } else {
+            updateOnGrantPanel();
+        }
     }
 
     /**
@@ -219,7 +269,8 @@ public abstract class UIFragment<T> extends Fragment {
         for (String folder : JsonDB.get(BookCSS.get().searchPathsJson)) {
             safFolders |= ExtUtils.isExteralSD(folder);
         }
-        boolean askPermission = isAskingPermission(canWrite, safFolders);
+        // On a TV there is no screen to grant it on: the notice would only lead to an error
+        boolean askPermission = isAskingPermission(canWrite, safFolders) && Android6.canAskAllFiles(getContext());
         boolean askLibrera = !askPermission && !canWrite && safFolders && !LibreraSafSync.isActive(getContext())
                 && LibreraSafSync.isProfileHidden(getContext());
         TextView message = onGrantPanel.findViewById(R.id.onGrantPermissionText);
@@ -227,7 +278,17 @@ public abstract class UIFragment<T> extends Fragment {
             message.setText(permissionMessage());
         }
 
-        Views.visible(onGrantPanel, isOnGrantPanelAllowed() && (askPermission || askLibrera));
+        boolean migrate = LibreraX.isMigrateNotice();
+        TextView migrateMessage = onGrantPanel.findViewById(R.id.onGrantMigrateText);
+        TextView migrateButton = onGrantPanel.findViewById(R.id.onGrantMigrateButtonText);
+        if (migrate && migrateMessage != null && migrateButton != null) {
+            boolean installed = LibreraX.isInstalled(getContext());
+            migrateMessage.setText(installed ? R.string.librerax_migrate_installed : R.string.librerax_migrate);
+            migrateButton.setText(installed ? R.string.export_to_librerax : R.string.librerax);
+        }
+
+        Views.visible(onGrantPanel, isOnGrantPanelAllowed() && (askPermission || askLibrera || migrate));
+        Views.visible(onGrantPanel.findViewById(R.id.onGrantMigrate), migrate);
         Views.visible(onGrantPanel.findViewById(R.id.onGrantPermission), askPermission);
         Views.visible(onGrantPanel.findViewById(R.id.onGrantLibrera), askLibrera);
     }
@@ -256,7 +317,7 @@ public abstract class UIFragment<T> extends Fragment {
         // in the theme colour rather than left to show whatever is behind it, and it runs the
         // full width, with no margin to break it away from the bar above it.
         if (floatingHeader.getBackground() == null) {
-            floatingHeader.setBackgroundColor(TintUtil.color);
+            floatingHeader.setBackgroundColor(headerColor());
             headerPainted = true;
         }
         if (floatingHeader.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
@@ -270,17 +331,19 @@ public abstract class UIFragment<T> extends Fragment {
         // under it to show through, and a held-back bar only looks unlike the one above it.
         if (getActivity() instanceof MainTabs2) {
             floatingHeader.getBackground()
-                          .setAlpha(AppsConfig.APP_TRANSPARENCY);
+                          .setAlpha(TintUtil.panelAlpha());
         }
-        // Every notice raised at the top of a page stands in the chrome, whichever it is.
+        // Every notice raised at the top of a page stands in the chrome, whichever it is, and
+        // so does a second row a tab keeps under its header (the Sync tab's status and button).
         floatingNotices.clear();
-        for (int id : new int[]{R.id.layoutOnGrant, R.id.layoutError}) {
+        for (int id : new int[]{R.id.layoutOnGrant, R.id.layoutError, R.id.headerChrome}) {
             View notice = column.findViewById(id);
             if (notice != null) {
                 floatingNotices.add(notice);
             }
         }
         paintFloatingNotice();
+        inkHeader();
 
         // Everything past here is the main screen's alone: pulling the list up behind the
         // chrome and carrying the status bar make no sense inside a dialog, which stands in
@@ -356,8 +419,12 @@ public abstract class UIFragment<T> extends Fragment {
             return;
         }
         if (scroller.getPaddingTop() != above || scroller.getPaddingBottom() != under) {
+            boolean atTop = scroller == recyclerView && !recyclerView.canScrollVertically(-1);
             ((ViewGroup) scroller).setClipToPadding(false);
             scroller.setPadding(scroller.getPaddingLeft(), above, scroller.getPaddingRight(), under);
+            if (atTop) {
+                recyclerView.scrollToPosition(0);
+            }
         }
     }
 
@@ -390,23 +457,126 @@ public abstract class UIFragment<T> extends Fragment {
             return;
         }
         if (headerPainted) {
-            floatingHeader.setBackgroundColor(TintUtil.color);
+            floatingHeader.setBackgroundColor(headerColor());
         }
         if (floatingHeader.getBackground() != null) {
-            floatingHeader.getBackground().setAlpha(AppsConfig.APP_TRANSPARENCY);
+            floatingHeader.getBackground().setAlpha(TintUtil.panelAlpha());
         }
         headerSquared = false;
         floatingHeader.requestLayout();
         paintFloatingNotice();
+        inkHeader();
+    }
+
+    private static boolean isInk() {
+        return AppState.get().appTheme == AppState.THEME_INK;
+    }
+
+    /**
+     * The colour the header is painted in: the theme's, or on Ink paper white like the tab
+     * strip above it. An e-ink reader showed the black band as white - with the white
+     * buttons on it gone - so on Ink the header is drawn black on white, which reads the
+     * same on any screen.
+     */
+    private static int headerColor() {
+        return isInk() ? Color.WHITE : TintUtil.color;
+    }
+
+    /**
+     * On Ink the header and the notices under it are paper, and what stands on them ink. A
+     * tab that paints its own header, or a panel in it, in the theme colour has that fill
+     * turned white here, after it has done so.
+     */
+    private void inkHeader() {
+        if (!isInk() || floatingHeader == null) {
+            return;
+        }
+        whiten(floatingHeader, true);
+        inkOver(floatingHeader);
+        for (View notice : floatingNotices) {
+            whiten(notice, true);
+            inkOver(notice);
+        }
+    }
+
+    /** Turns the theme-coloured fills under a view white - every fill for the band itself. */
+    private static void whiten(View view, boolean band) {
+        Drawable background = view.getBackground();
+        if (background != null) {
+            if (background instanceof ColorDrawable) {
+                if (band || sameColor(((ColorDrawable) background).getColor(), TintUtil.color)) {
+                    int alpha = background.getAlpha();
+                    ((ColorDrawable) background).setColor(Color.WHITE);
+                    background.setAlpha(alpha);
+                }
+            } else {
+                whitenFills(background.mutate(), band, 0);
+            }
+            view.invalidate();
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                whiten(group.getChildAt(i), false);
+            }
+        }
+    }
+
+    private static void whitenFills(Drawable drawable, boolean band, int depth) {
+        if (drawable == null || depth > 4) {
+            return;
+        }
+        if (drawable instanceof GradientDrawable) {
+            GradientDrawable shape = (GradientDrawable) drawable;
+            ColorStateList fill = shape.getColor();
+            if (fill != null && (band || sameColor(fill.getDefaultColor(), TintUtil.color))) {
+                shape.setColor(Color.WHITE);
+            }
+        } else if (drawable instanceof LayerDrawable) {
+            LayerDrawable layers = (LayerDrawable) drawable;
+            for (int i = 0; i < layers.getNumberOfLayers(); i++) {
+                if (layers.getId(i) != android.R.id.mask) {
+                    whitenFills(layers.getDrawable(i), band, depth + 1);
+                }
+            }
+        } else if (drawable instanceof DrawableContainer) {
+            whitenFills(drawable.getCurrent(), band, depth + 1);
+        } else if (drawable instanceof InsetDrawable) {
+            whitenFills(((InsetDrawable) drawable).getDrawable(), band, depth + 1);
+        }
+    }
+
+    private static boolean sameColor(int a, int b) {
+        return (a & 0xFFFFFF) == (b & 0xFFFFFF) && Color.alpha(a) > 0;
+    }
+
+    private static void inkOver(View view) {
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                inkOver(group.getChildAt(i));
+            }
+        } else if (view instanceof ImageView) {
+            TintUtil.setTintImageNoAlpha((ImageView) view, Color.BLACK);
+        } else if (view instanceof TextView) {
+            TextView text = (TextView) view;
+            text.setTextColor(Color.BLACK);
+            text.setHintTextColor(Color.DKGRAY);
+            text.setShadowLayer(0, 0, 0, Color.TRANSPARENT);
+            // A ringed button's ring is drawn in the colour of its words
+            if (text.getTag(R.id.linkButton) != null || "textLinkWhite".equals(text.getTag()) || "textLink".equals(text.getTag())) {
+                TintUtil.setRingColor(text, Color.BLACK);
+            }
+        }
     }
 
     private void paintFloatingNotice() {
         boolean overPage = getActivity() instanceof MainTabs2;
         for (View notice : floatingNotices) {
-            notice.setBackgroundColor(TintUtil.color);
+            notice.setBackgroundColor(headerColor());
             if (overPage) {
                 notice.getBackground()
-                      .setAlpha(AppsConfig.APP_TRANSPARENCY);
+                      .setAlpha(TintUtil.panelAlpha());
             }
         }
     }
@@ -473,6 +643,13 @@ public abstract class UIFragment<T> extends Fragment {
     }
 
     public abstract void notifyFragment();
+
+    /** Binds the items shown again, for their covers, without reading the list again. */
+    public void rebindItems() {
+        if (recyclerView != null && recyclerView.getAdapter() != null) {
+            recyclerView.getAdapter().notifyDataSetChanged();
+        }
+    }
 
     public abstract void resetFragment();
 
@@ -543,9 +720,143 @@ public abstract class UIFragment<T> extends Fragment {
 
     boolean isSecondTime = false;
 
+    /**
+     * A page focusable in touch mode, so that a tap does not leave its search field focused and
+     * the keyboard up. Out of touch mode that made the whole page a stop of its own for the TV
+     * remote, and the one focus fell back on: there it lets its own buttons and rows go first.
+     */
+    private static void keepFocusOffPage(final View page) {
+        if (!(page instanceof ViewGroup) || !page.isFocusableInTouchMode()) {
+            return;
+        }
+        final ViewGroup group = (ViewGroup) page;
+        final ViewTreeObserver.OnTouchModeChangeListener follow = inTouchMode ->
+                group.setDescendantFocusability(inTouchMode ? ViewGroup.FOCUS_BEFORE_DESCENDANTS : ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        follow.onTouchModeChanged(page.isInTouchMode());
+        page.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                follow.onTouchModeChanged(v.isInTouchMode());
+                v.getViewTreeObserver().addOnTouchModeChangeListener(follow);
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+                v.getViewTreeObserver().removeOnTouchModeChangeListener(follow);
+            }
+        });
+        if (page.isAttachedToWindow()) {
+            page.getViewTreeObserver().addOnTouchModeChangeListener(follow);
+        }
+    }
+
+    /*
+     * With a TV remote the list keeps its focus: a book opened from it, and closed again, comes
+     * back focused; a folder opened from it comes up focused on its first row. The list is read
+     * again on the way back, and the views that had the focus are gone with the old reading, so
+     * the item is focused again once the new one is shown.
+     */
+    private int focusedPosition = RecyclerView.NO_POSITION;
+    private long refocusUntil;
+
+    /** When an arrow key last moved the focus: see {@link #onArrowKey()}. */
+    private static long lastArrowKey;
+
+    /** The activity saw an arrow key: the focus change it makes is the user's own. */
+    public static void onArrowKey() {
+        lastArrowKey = SystemClock.uptimeMillis();
+    }
+
+    /**
+     * Focus the user moved out of the list with the arrows stays where they put it: the list is
+     * not focused again behind their back. Focus lost because a new reading took its row away
+     * is given back.
+     */
+    private final ViewTreeObserver.OnGlobalFocusChangeListener userMovedFocus = (oldFocus, newFocus) -> {
+        if (recyclerView == null || newFocus == null || focusedPosition == RecyclerView.NO_POSITION) {
+            return;
+        }
+        int now = focusedItemPosition();
+        if (now != RecyclerView.NO_POSITION) {
+            focusedPosition = now; // moved along the list: that row is the one to come back to
+        } else if (SystemClock.uptimeMillis() - lastArrowKey < 300) {
+            focusedPosition = RecyclerView.NO_POSITION;
+        }
+    };
+
+    private void watchFocus() {
+        if (recyclerView != null) {
+            ViewTreeObserver observer = recyclerView.getViewTreeObserver();
+            observer.removeOnGlobalFocusChangeListener(userMovedFocus);
+            observer.addOnGlobalFocusChangeListener(userMovedFocus);
+        }
+    }
+
+    private int focusedItemPosition() {
+        if (recyclerView == null) {
+            return RecyclerView.NO_POSITION;
+        }
+        View focused = recyclerView.findFocus();
+        View item = focused == null ? null : recyclerView.findContainingItemView(focused);
+        return item == null ? RecyclerView.NO_POSITION : recyclerView.getChildAdapterPosition(item);
+    }
+
+    /** The list had the focus: the next reading of it is focused on this item. */
+    protected void focusListAfterUpdate(int position) {
+        if (recyclerView == null || recyclerView.isInTouchMode() || focusedItemPosition() == RecyclerView.NO_POSITION) {
+            return;
+        }
+        focusedPosition = position;
+        refocusUntil = SystemClock.uptimeMillis() + REFOCUS_MS;
+        watchFocus();
+    }
+
+    /** How long after the list was left or a folder opened a new reading of it is still waited for. */
+    private static final long REFOCUS_MS = 15000;
+
+    private void refocusList(final int attempt) {
+        if (recyclerView == null || focusedPosition == RecyclerView.NO_POSITION || getActivity() == null
+                || recyclerView.isInTouchMode() || SystemClock.uptimeMillis() > refocusUntil) {
+            return;
+        }
+        RecyclerView.Adapter<?> adapter = recyclerView.getAdapter();
+        // Until the new reading is laid out, the old rows - the focused one among them - are
+        // still there, on their way out
+        if (adapter != null && adapter.getItemCount() > 0 && !recyclerView.hasPendingAdapterUpdates()) {
+            if (focusedItemPosition() != RecyclerView.NO_POSITION) {
+                return; // focused in the list already: by the user, or kept through the reading
+            }
+            final int position = Math.min(focusedPosition, adapter.getItemCount() - 1);
+            RecyclerView.ViewHolder holder = recyclerView.findViewHolderForAdapterPosition(position);
+            if (holder == null) {
+                recyclerView.scrollToPosition(position);
+            } else {
+                // that row, or the first one after it that can be focused: a list may open on a
+                // header, a divider
+                for (int p = position; p < adapter.getItemCount() && p < position + 20; p++) {
+                    RecyclerView.ViewHolder row = recyclerView.findViewHolderForAdapterPosition(p);
+                    if (row == null) {
+                        break;
+                    }
+                    if (row.itemView.requestFocus()) {
+                        return;
+                    }
+                }
+            }
+        }
+        if (attempt < 10) {
+            recyclerView.postDelayed(() -> refocusList(attempt + 1), 100);
+        }
+    }
+
     @Override
     public void onResume() {
         super.onResume();
+        if (focusedPosition != RecyclerView.NO_POSITION && recyclerView != null) {
+            refocusUntil = SystemClock.uptimeMillis() + REFOCUS_MS;
+            watchFocus();
+            recyclerView.postDelayed(() -> refocusList(0), 200);
+        }
         updateOnGrantPanel();
         LOG.d("isSecondTime",isSecondTime);
         if (isSecondTime) {
@@ -571,6 +882,10 @@ public abstract class UIFragment<T> extends Fragment {
     @Override
     public void onPause() {
         super.onPause();
+        focusedPosition = focusedItemPosition();
+        if (recyclerView != null) {
+            recyclerView.getViewTreeObserver().removeOnGlobalFocusChangeListener(userMovedFocus);
+        }
         if (getActivity() != null) {
             LocalBroadcastManager.getInstance(getActivity()).unregisterReceiver(broadcastReceiver);
             EventBus.getDefault().unregister(this);
@@ -609,63 +924,115 @@ public abstract class UIFragment<T> extends Fragment {
     }
 
     public void populate() {
-        if (inProgress) {
-            LOG.d("IN_PROGRESS");
+        populate(false);
+    }
+
+    /**
+     * Reads the list again without the progress bar: for a list refreshed while it is shown, as
+     * the library is while a scan saves books into it.
+     */
+    public void populateQuietly() {
+        populate(true);
+    }
+
+    /*
+     * The list is read on one thread at a time, and everything about it is decided on the main
+     * thread (PR 1703). A refresh asked for while the list is read - or while there is no view to
+     * show it in - is not dropped: the list is read once more when that is done, or once the view
+     * is there. The posts go through a handler of their own, as onDetach clears `handler`.
+     */
+    private final Handler populationHandler = new Handler(Looper.getMainLooper());
+    /** Asked for while the list was being read, or while there was no view. */
+    private boolean populateAgain;
+    /** Every refresh asked for meanwhile was a quiet one: a scan saving books, not the user. */
+    private boolean populateAgainQuietly = true;
+    /** Which reading may still show its list: a newer one, or a new view, puts the older out. */
+    private int populateGeneration;
+    private final Runnable showProgress = () -> {
+        if (inProgress && MyProgressBar != null) {
+            MyProgressBar.setVisibility(View.VISIBLE);
+        }
+    };
+
+    @Override
+    public void onDestroyView() {
+        // A list read for this view is not shown in the next one: that one reads its own
+        populateGeneration++;
+        populateAgain = true;
+        populateAgainQuietly = false;
+        populationHandler.removeCallbacks(showProgress);
+        super.onDestroyView();
+    }
+
+    private void populate(final boolean quietly) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            populationHandler.post(() -> populate(quietly));
+            return;
+        }
+        if (inProgress || !isAdded() || getView() == null) {
+            LOG.d("IN_PROGRESS", inProgress, "view", getView() != null);
+            populateAgain = true;
+            populateAgainQuietly &= quietly;
             return;
         }
 
-        final Runnable target = () -> {
+        final int generation = ++populateGeneration;
+        inProgress = true;
+        populateAgain = false;
+        populateAgainQuietly = true;
+        if (!quietly) {
+            populationHandler.postDelayed(showProgress, 100);
+        }
 
-            if (getActivity() == null) {
-                return;
-            }
-
-            getActivity().runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    if (MyProgressBar != null) {
-                        handler.postDelayed(new Runnable() {
-
-                            @Override
-                            public void run() {
-                                MyProgressBar.setVisibility(View.VISIBLE);
-                            }
-                        }, 100);
-                    }
+        try {
+            AppsConfig.executorService.submit(() -> {
+                List<T> result = null;
+                boolean read = false;
+                try {
+                    // The reader just left may still be writing where the book was closed
+                    SharedBooks.awaitRows();
+                    result = prepareDataInBackgroundSync();
+                    read = true;
+                } catch (Throwable e) {
+                    // A refresh asked for meanwhile still runs
+                    LOG.e(e);
                 }
-            });
-
-            final List<T> result;
-            try {
-                inProgress = true;
-                result = prepareDataInBackgroundSync();
-            } finally {
-                inProgress = false;
-
-            }
-            if (isDetached() || Apps.isDestroyedActivity(getActivity())) {
-                return;
-            }
-
-            getActivity().runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    if (isAdded()) {
-                        if (MyProgressBar != null) {
-                            handler.removeCallbacksAndMessages(null);
-                            MyProgressBar.setVisibility(View.GONE);
-                        }
+                final List<T> list = result;
+                final boolean ready = read;
+                populationHandler.post(() -> {
+                    inProgress = false;
+                    populationHandler.removeCallbacks(showProgress);
+                    if (!isAdded() || getView() == null) {
+                        return; // onViewCreated reads it again
+                    }
+                    if (MyProgressBar != null) {
+                        MyProgressBar.setVisibility(View.GONE);
+                    }
+                    // Read before the user changed what the list shows - a filter, the sorting -
+                    // it would flash up wrong: the next reading is shown instead. A scan's quiet
+                    // refreshes do not put it out, or a list slower to read than the scan saves
+                    // books would show nothing new until the scan ends.
+                    final boolean outdated = populateAgain && !populateAgainQuietly;
+                    if (ready && !outdated && generation == populateGeneration) {
                         try {
-                            populateDataInUI(result);
+                            populateDataInUI(list);
                         } catch (Exception e) {
                             LOG.e(e);
                         }
+                        if (recyclerView != null) {
+                            recyclerView.post(() -> refocusList(0));
+                        }
                     }
-
-                }
+                    if (populateAgain) {
+                        populate(populateAgainQuietly);
+                    }
+                });
             });
-        };
-        AppsConfig.executorService.submit(target);
+        } catch (RuntimeException e) {
+            inProgress = false;
+            populationHandler.removeCallbacks(showProgress);
+            throw e;
+        }
     }
 
     /** Width of one grid column in dp, 0 when the list is not a grid. */
@@ -727,7 +1094,7 @@ public abstract class UIFragment<T> extends Fragment {
             gridColumnDP = AppState.get().coverBigSize;
             gridMinColumns = 1;
 
-            GridLayoutManager mGridManager = new GridLayoutManager(getActivity(), gridColumns());
+            GridLayoutManager mGridManager = new SafeGridLayoutManager(getActivity(), gridColumns());
 
             mGridManager.setSpanSizeLookup(new SpanSizeLookup() {
 
@@ -782,7 +1149,7 @@ public abstract class UIFragment<T> extends Fragment {
         } else if (mode == AppState.MODE_LIST_COMPACT) {
             gridColumnDP = 300;
             gridMinColumns = 2;
-            GridLayoutManager mGridManager = new GridLayoutManager(getActivity(), gridColumns());
+            GridLayoutManager mGridManager = new SafeGridLayoutManager(getActivity(), gridColumns());
 
             mGridManager.setSpanSizeLookup(new SpanSizeLookup() {
 

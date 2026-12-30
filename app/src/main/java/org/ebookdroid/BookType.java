@@ -16,6 +16,8 @@ import org.ebookdroid.droids.EpubContext;
 import org.ebookdroid.droids.Fb2Context;
 import org.ebookdroid.droids.FolderContext;
 import org.ebookdroid.droids.HtmlContext;
+import org.ebookdroid.droids.ChmContext;
+import org.ebookdroid.droids.LitContext;
 import org.ebookdroid.droids.MdContext;
 import org.ebookdroid.droids.MhtContext;
 import org.ebookdroid.droids.MobiContext;
@@ -24,6 +26,7 @@ import org.ebookdroid.droids.RtfContext;
 import org.ebookdroid.droids.TxtContext;
 import org.ebookdroid.droids.ZipContext;
 import org.ebookdroid.droids.comic.codec.ComicContext;
+import org.ebookdroid.droids.tiff.codec.TiffContext;
 import org.ebookdroid.droids.djvu.codec.DjvuContext;
 import org.ebookdroid.droids.mupdf.codec.PdfContext;
 import org.ebookdroid.droids.pdfium.codec.PdfiumContext;
@@ -38,12 +41,12 @@ import java.util.Map;
 public enum BookType {
 
     /**
-     * .xps and .tiff share MuPDF's context with the PDFs and are read by MuPDF alone - PDFium
-     * reads neither - so a build without MuPDF does not offer them. "xxx" is how this enum says
-     * "no extension", as DOCX does below.
+     * .xps shares MuPDF's context with the PDFs and is read by MuPDF alone - PDFium does not read
+     * it - so a build without MuPDF does not offer it. .tiff is read by libtiff in every build,
+     * MuPDF or not ({@link TiffContext}), every image of it a page.
      */
     PDF(PdfContext.class, false, false, Engines.IS_MUPDF ? list("pdf", "xps") : list("pdf"), list("application/pdf","application/oxps","application/vnd.ms-xpsdocument")),
-    TIFF(PdfContext.class, false, false, Engines.IS_MUPDF ? list("tiff", "tif") : list("xxx"), list("image/tiff")),
+    TIFF(TiffContext.class, false, false, list("tiff", "tif"), list("image/tiff")),
 
     // Comics are read by the comic engine in every build, MuPDF or not: libarchive in place
     CBZ(ComicContext.class, false, true, list("cbz"), list("application/x-cbz","application/comicbook+zip")),
@@ -60,6 +63,12 @@ public enum BookType {
             list("application/fb2", "application/x-fictionbook", "application/x-fictionbook+xml", "application/x-fb2", "application/fb2+zip", "application/fb2.zip", "application/x-zip-compressed-fb2")),
 
     MOBI(MobiContext.class, true, true, list("mobi", "azw", "azw3", "azw4", "pdb", "prc"), list("application/x-mobipocket-ebook", "application/x-palm-database","application/x-mobi8-ebook","application/x-kindle-application","application/vnd.amazon.mobi8-ebook")),
+
+    // Microsoft Reader, converted to EPUB
+    LIT(LitContext.class, true, true, list("lit"), list("application/x-ms-reader")),
+
+    // Converted to an EPUB (ChmToEpub), so every build reads it, foliate where there is no MuPDF
+    CHM(ChmContext.class, true, true, list("chm"), list("application/x-chm", "application/vnd.ms-htmlhelp", "application/x-ms-chm")),
 
     TXT(TxtContext.class, true, true, list("txt", "playlist","log","ini"), list("text/plain","text/x-log")),
 

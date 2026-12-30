@@ -5,15 +5,17 @@ import android.app.PendingIntent;
 import android.app.PendingIntent.CanceledException;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Color;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.AttributeSet;
+import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.MenuItem;
 import android.view.MenuItem.OnMenuItemClickListener;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.SeekBar;
@@ -23,10 +25,12 @@ import android.widget.TextView;
 import com.foobnix.android.utils.Apps;
 import com.foobnix.android.utils.LOG;
 import com.foobnix.android.utils.TxtUtils;
+import com.foobnix.model.AppSP;
 import com.foobnix.pdf.info.R;
 import com.foobnix.pdf.info.TintUtil;
 import com.foobnix.pdf.info.Urls;
 import com.foobnix.pdf.info.model.BookCSS;
+import com.foobnix.pdf.info.view.LandscapeSplit;
 import com.foobnix.pdf.info.view.MyPopupMenu;
 import com.foobnix.pdf.info.wrapper.DocumentController;
 import com.foobnix.pdf.info.wrapper.MagicHelper;
@@ -49,30 +53,48 @@ public class TTSControlsView extends FrameLayout {
     private TextView seekMax;
     private TextView trackName;
     private ImageView ttsPrevTrack;
+    // Five seconds back and on in a file; a stream has nowhere to seek, so they go
+    private ImageView ttsPrev;
+    private ImageView ttsNext;
     private ImageView ttsNextTrack;
+    private ImageView ttsCurrentPage;
+    private Runnable onCurrentPage;
     private int colorTint;
     Runnable update = new Runnable() {
 
         @Override
         public void run() {
             try {
+                standInPanel();
                 if (TTSEngine.get().isMp3()) {
                     initMp3();
-                    if (TTSEngine.get().mp != null) {
+                    // a stream has no length to seek in: only its name is shown
+                    final int seek = TTSEngine.get().isStream() ? View.GONE : View.VISIBLE;
+                    seekMp3.setVisibility(seek);
+                    seekCurrent.setVisibility(seek);
+                    seekMax.setVisibility(seek);
+                    if (TTSEngine.get().isMp3Seekable()) {
                         seekCurrent.setText(TxtUtils.getMp3TimeString(TTSEngine.get().mp.getCurrentPosition()));
                         seekMax.setText(TxtUtils.getMp3TimeString(TTSEngine.get().mp.getDuration()));
 
                         seekMp3.setMax(TTSEngine.get().mp.getDuration());
                         seekMp3.setProgress(TTSEngine.get().mp.getCurrentPosition());
-
+                    }
+                    if (TTSEngine.get().mp != null) {
                         udateButtons();
                     }
 
                 } else {
+                    // Closed with the stop mark, or never loaded: the line is the reading's again
                     layoutMp3.setVisibility(View.GONE);
                     trackName.setVisibility(View.GONE);
+                    ttsPrevTrack.setVisibility(View.GONE);
+                    ttsNextTrack.setVisibility(View.GONE);
+                    ttsPrev.setVisibility(View.VISIBLE);
+                    ttsNext.setVisibility(View.VISIBLE);
                 }
 
+                showCurrentPage();
                 LOG.d("TtsStatus-isPlaying", TTSEngine.get().isPlaying());
                 ttsPlayPause.setImageResource(TTSEngine.get().isPlaying() ? R.drawable.glyphicons_174_pause : R.drawable.glyphicons_175_play);
             } catch (Exception e) {
@@ -80,6 +102,47 @@ public class TTSControlsView extends FrameLayout {
             }
         }
     };
+
+    /**
+     * The row does not wrap and a dialog can be narrower than its buttons, the more so with the
+     * track buttons of an MP3 showing: they give up size there rather than being cut off.
+     */
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        final ViewGroup row = (ViewGroup) view.findViewById(R.id.ttsStop).getParent();
+        final int available = MeasureSpec.getSize(widthMeasureSpec);
+        if (available > 0) {
+            int visible = 0;
+            int margins = 0;
+            for (int i = 0; i < row.getChildCount(); i++) {
+                final View child = row.getChildAt(i);
+                if (child.getVisibility() != View.GONE) {
+                    visible++;
+                    margins += ((MarginLayoutParams) child.getLayoutParams()).leftMargin;
+                }
+            }
+            // Beside the bottom bar's buttons, turned on its side, as small as they are
+            final int full = getResources().getDimensionPixelSize(
+                    inLandscapeSplit() ? R.dimen.wh_button : R.dimen.wh_tts_button);
+            final int size = visible == 0 ? full : Math.min(full, (available - margins) / visible);
+            for (int i = 0; i < row.getChildCount(); i++) {
+                final ViewGroup.LayoutParams params = row.getChildAt(i).getLayoutParams();
+                params.width = size;
+                params.height = size;
+            }
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+    }
+
+    /** Standing in a row LandscapeSplit put beside another. */
+    private boolean inLandscapeSplit() {
+        for (ViewParent p = getParent(); p instanceof View; p = p.getParent()) {
+            if (((View) p).getTag(R.id.landscapeSplit) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     @Override
     public void setBackgroundColor(int color) {
@@ -99,11 +162,12 @@ public class TTSControlsView extends FrameLayout {
         ttsPlayPause = (ImageView) view.findViewById(R.id.ttsPlay);
 
 
-        final ImageView ttsNext = (ImageView) view.findViewById(R.id.ttsNext);
-        final ImageView ttsPrev = (ImageView) view.findViewById(R.id.ttsPrev);
+        ttsNext = (ImageView) view.findViewById(R.id.ttsNext);
+        ttsPrev = (ImageView) view.findViewById(R.id.ttsPrev);
 
         ttsPrevTrack = (ImageView) view.findViewById(R.id.ttsPrevTrack);
         ttsNextTrack = (ImageView) view.findViewById(R.id.ttsNextTrack);
+        ttsCurrentPage = (ImageView) view.findViewById(R.id.ttsCurrentPage);
         trackName = (TextView) view.findViewById(R.id.trackName);
 
         ttsDialog = (ImageView) view.findViewById(R.id.ttsDialog);
@@ -123,6 +187,7 @@ public class TTSControlsView extends FrameLayout {
         TintUtil.setTintImageWithAlpha(ttsDialog, colorTint, alpha);
         TintUtil.setTintImageWithAlpha(ttsPrevTrack, colorTint, alpha);
         TintUtil.setTintImageWithAlpha(ttsNextTrack, colorTint, alpha);
+        TintUtil.setTintImageWithAlpha(ttsCurrentPage, colorTint, alpha);
         TintUtil.setTintText(trackName, colorTint);
 
         // TxtUtils.updateAllLinks(view);
@@ -192,6 +257,21 @@ public class TTSControlsView extends FrameLayout {
             }
         });
 
+        // The page being read aloud is the last one TTS started, kept 0-based like the page
+        // the reader follows it to.
+        ttsCurrentPage.setOnClickListener(new OnClickListener() {
+
+            @Override
+            public void onClick(View v) {
+                if (controller != null) {
+                    controller.onGoToPage(AppSP.get().lastBookPage + 1);
+                }
+                if (onCurrentPage != null) {
+                    onCurrentPage.run();
+                }
+            }
+        });
+
         ttsPlayPause.setOnLongClickListener(new OnLongClickListener() {
 
             @Override
@@ -224,6 +304,11 @@ public class TTSControlsView extends FrameLayout {
 
             @Override
             public void onClick(View v) {
+                if (TTSEngine.get().isStream()) {
+                    TTSEngine.get().mp3Prev();
+                    udateButtons();
+                    return;
+                }
                 String track = TTSTracks.getPrevTrack();
                 if (track != null) {
                     BookCSS.get().mp3BookPath(track);
@@ -237,6 +322,11 @@ public class TTSControlsView extends FrameLayout {
 
             @Override
             public void onClick(View v) {
+                if (TTSEngine.get().isStream()) {
+                    TTSEngine.get().mp3Next();
+                    udateButtons();
+                    return;
+                }
                 String track = TTSTracks.getNextTrack();
                 if (track != null) {
                     BookCSS.get().mp3BookPath(track);
@@ -246,7 +336,7 @@ public class TTSControlsView extends FrameLayout {
             }
         });
 
-        if (TTSTracks.isMultyTracks()) {
+        if (TTSEngine.get().isMp3() && TTSTracks.isMultyTracks()) {
             ttsPrevTrack.setVisibility(View.VISIBLE);
             ttsNextTrack.setVisibility(View.VISIBLE);
         } else {
@@ -260,6 +350,14 @@ public class TTSControlsView extends FrameLayout {
 
             @Override
             public void onClick(View v) {
+                if (TTSEngine.get().isStream()) {
+                    // the stations to choose from, with the stream playing already
+                    StreamDialog.show(v.getContext(), entry -> {
+                        TTSEngine.get().playStream(entry);
+                        udateButtons();
+                    });
+                    return;
+                }
                 MyPopupMenu menu = new MyPopupMenu(v);
                 for (final File file : TTSTracks.getAllMp3InFolder()) {
                     menu.getMenu().add(file.getName()).setOnMenuItemClickListener(new OnMenuItemClickListener() {
@@ -287,6 +385,7 @@ public class TTSControlsView extends FrameLayout {
         Apps.accessibilityButtonSize(ttsPrevTrack);
         Apps.accessibilityButtonSize(ttsDialog);
         Apps.accessibilityButtonSize(ttsStop);
+        Apps.accessibilityButtonSize(ttsCurrentPage);
 
     }
 
@@ -299,7 +398,7 @@ public class TTSControlsView extends FrameLayout {
         colorTint = color;
         int alpha = 240;
         for (int id : new int[]{R.id.ttsStop, R.id.ttsPlay, R.id.ttsNext, R.id.ttsPrev, R.id.ttsDialog,
-                R.id.ttsPrevTrack, R.id.ttsNextTrack}) {
+                R.id.ttsPrevTrack, R.id.ttsNextTrack, R.id.ttsCurrentPage}) {
             View mark = view.findViewById(id);
             if (mark instanceof ImageView) {
                 TintUtil.setTintImageWithAlpha((ImageView) mark, color, alpha);
@@ -314,6 +413,17 @@ public class TTSControlsView extends FrameLayout {
 
     public void setDC(DocumentController dc) {
         controller = dc;
+        showCurrentPage();
+    }
+
+    /**
+     * The wave that goes back to the page being read stands only by a book open in the reader,
+     * and not while an MP3 plays, which has no page in the book.
+     */
+    private void showCurrentPage() {
+        if (ttsCurrentPage != null) {
+            ttsCurrentPage.setVisibility(controller != null && !TTSEngine.get().isMp3() ? View.VISIBLE : View.GONE);
+        }
     }
 
     /**
@@ -339,6 +449,11 @@ public class TTSControlsView extends FrameLayout {
         setAlpha(0.6f);
     }
 
+    /** Run after the wave has gone back to the page being read; the reader closes its panels there. */
+    public void setOnCurrentPage(Runnable run) {
+        onCurrentPage = run;
+    }
+
     public void addOnDialogRunnable(final Runnable run) {
         // The mark that opens the settings stays hidden: the line carries the four controls
         // that play the book and nothing else, and the settings are reached from the bar.
@@ -355,7 +470,6 @@ public class TTSControlsView extends FrameLayout {
         if (TTSEngine.get().isMp3() && layoutMp3.getVisibility() == View.GONE) {
             layoutMp3.setVisibility(View.VISIBLE);
             trackName.setVisibility(View.VISIBLE);
-            view.setBackgroundColor(Color.parseColor("#ddffffff"));
 
             udateButtons();
 
@@ -373,7 +487,7 @@ public class TTSControlsView extends FrameLayout {
 
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                    if (fromUser && TTSEngine.get().mp != null) {
+                    if (fromUser && TTSEngine.get().isMp3Seekable()) {
                         LOG.d("Seek-onProgressChanged", progress);
                         TTSEngine.get().mp.seekTo(progress);
                     }
@@ -386,9 +500,14 @@ public class TTSControlsView extends FrameLayout {
     public void udateButtons() {
         trackName.setText("☰ "+TTSTracks.getCurrentTrackName());
 
-        boolean isMulty = TTSTracks.isMultyTracks();
+        // A stream has no seconds to step through: < and > beside play change the station, as
+        // < || >, and the track buttons would only do the same again
+        final boolean stream = TTSEngine.get().isStream();
+        boolean isMulty = !stream && TTSTracks.isMultyTracks();
         ttsPrevTrack.setVisibility(TxtUtils.visibleIf(isMulty));
         ttsNextTrack.setVisibility(TxtUtils.visibleIf(isMulty));
+        ttsPrev.setVisibility(View.VISIBLE);
+        ttsNext.setVisibility(View.VISIBLE);
 
         //TintUtil.setTintImageWithAlpha(ttsPrevTrack, TTSTracks.getPrevTrack() != null ? colorTint : Color.GRAY);
         //TintUtil.setTintImageWithAlpha(ttsNextTrack, TTSTracks.getNextTrack() != null ? colorTint : Color.GRAY);
@@ -402,6 +521,57 @@ public class TTSControlsView extends FrameLayout {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         EventBus.getDefault().register(this);
+        // Not while the window is still adding this view
+        post(this::standInPanel);
+    }
+
+    /**
+     * In the recent panel the controls stand in the middle of the row that names it, but an MP3
+     * brings its name and seek line, too wide for that upright, and the panel's tabs want the
+     * row to themselves: while either is there they stand on a line of their own above the row,
+     * and go back into it after.
+     */
+    public void standInPanel() {
+        if (!(getParent() instanceof ViewGroup)) {
+            return;
+        }
+        final ViewGroup parent = (ViewGroup) getParent();
+        final boolean mp3 = TTSEngine.get().isMp3();
+        final View tabs = getRootView().findViewById(R.id.playListTabsScroll);
+        // Turned on its side the row is half the bar beside the buttons (LandscapeSplit), room
+        // enough for the music's name and seek line: it stays where the reading controls stand.
+        // Tabs over the strip at the head of the panel leave the row to them.
+        final boolean above = mp3 && !LandscapeSplit.isLandscape(null)
+                || tabs != null && tabs.getVisibility() == View.VISIBLE
+                && LandscapeSplit.tabsBesideControls(tabs);
+        // Music takes the whole width of its slot, half the bar on its side: the name of a
+        // station is long, and wrapped round the buttons it was cut after a word
+        final ViewGroup.LayoutParams own = getLayoutParams();
+        final int width = mp3 ? ViewGroup.LayoutParams.MATCH_PARENT : ViewGroup.LayoutParams.WRAP_CONTENT;
+        if (own != null && own.width != width
+                && (parent.getId() == R.id.ttsControlsSlot || parent.getId() == R.id.ttsControlsSlotTop)) {
+            own.width = width;
+            setLayoutParams(own);
+        }
+        final int target;
+        if (above && parent.getId() == R.id.ttsControlsSlot) {
+            target = R.id.ttsControlsSlotTop;
+        } else if (!above && parent.getId() == R.id.ttsControlsSlotTop) {
+            target = R.id.ttsControlsSlot;
+        } else {
+            return;
+        }
+        final View slot = getRootView().findViewById(target);
+        if (!(slot instanceof ViewGroup)) {
+            return;
+        }
+        parent.removeView(this);
+        final FrameLayout.LayoutParams lp =
+                new FrameLayout.LayoutParams(mp3 ? FrameLayout.LayoutParams.MATCH_PARENT :
+                                             FrameLayout.LayoutParams.WRAP_CONTENT,
+                                             FrameLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER;
+        ((ViewGroup) slot).addView(this, lp);
     }
 
     @Override

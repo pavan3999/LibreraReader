@@ -11,6 +11,7 @@ import com.foobnix.model.AppBookmark;
 import com.foobnix.model.AppData;
 import com.foobnix.model.AppProfile;
 import com.foobnix.model.AppState;
+import com.foobnix.model.MyPath;
 import com.foobnix.pdf.info.presentation.BookmarksAdapter;
 
 import org.librera.LinkedJSONObject;
@@ -19,9 +20,12 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 
 public class BookmarksData {
@@ -62,15 +66,52 @@ public class BookmarksData {
             return;
         }
 
-        try {
-            LinkedJSONObject obj = IO.readJsonObject(bookmark.file);
-            if (obj.has("" + bookmark.t)) {
-                obj.remove("" + bookmark.t);
-            }
-            IO.writeObjSync(bookmark.file, obj);
-        } catch (Exception e) {
-            LOG.e(e);
+        removeEverywhere(AppProfile.APP_BOOKMARKS_JSON, bookmark.file, bookmark.t, bookmark.path);
+    }
+
+    /**
+     * Takes a mark out of the file it was read from, and out of every other device's file that
+     * holds the same one: the lists are read from all of them, so a copy left in one came back.
+     */
+    static void removeEverywhere(String name, File readFrom, long time, String path) {
+        final String key = "" + time;
+        final String book = ExtUtils.getFileName(MyPath.toAbsolute(path));
+        final Set<File> files = new LinkedHashSet<>();
+        if (readFrom != null) {
+            files.add(readFrom);
         }
+        files.addAll(AppProfile.getAllFiles(name));
+        for (File file : files) {
+            try {
+                final LinkedJSONObject obj = IO.readJsonObject(file);
+                final LinkedJSONObject mark = obj.optJSONObject(key);
+                if (mark == null) {
+                    continue;
+                }
+                // Two devices can have made different marks at the same moment
+                if (!file.equals(readFrom) && !book.equals(ExtUtils.getFileName(MyPath.toAbsolute(mark.optString("path"))))) {
+                    continue;
+                }
+                obj.remove(key);
+                IO.writeObjSync(file, obj);
+            } catch (Exception e) {
+                LOG.e(e);
+            }
+        }
+    }
+
+    /** The files of every device, this one's first: of a bookmark in two of them it has the newer text. */
+    private static List<File> files() {
+        final List<File> files = AppProfile.getAllFiles(AppProfile.APP_BOOKMARKS_JSON);
+        if (files.remove(AppProfile.syncBookmarks)) {
+            files.add(0, AppProfile.syncBookmarks);
+        }
+        return files;
+    }
+
+    /** One bookmark: the same moment in the same book, whichever devices' files it is in. */
+    private static String identity(AppBookmark bookmark) {
+        return bookmark.t + "|" + ExtUtils.getFileName(MyPath.toAbsolute(bookmark.path));
     }
 
     public List<AppBookmark> getBookmarksByBook(File file) {
@@ -80,7 +121,11 @@ public class BookmarksData {
         return getBookmarksByBook(file.getPath());
     }
 
-    public synchronized List<AppBookmark> getAll(Context c) {
+    public List<AppBookmark> getAll(Context c) {
+        return getAll(c, new MovedBooks());
+    }
+
+    private synchronized List<AppBookmark> getAll(Context c, MovedBooks moved) {
         LOG.d("AppBookmark-get","getAll");
 
         final List<AppBookmark> all = getAll();
@@ -88,6 +133,7 @@ public class BookmarksData {
         String fast = c.getString(R.string.fast_bookmark);
         while (iterator.hasNext()) {
             final AppBookmark next = iterator.next();
+            moved.follow(next);
 
             if (AppState.get().isShowOnlyAvailabeBooks && !isBookAvailable(next.getPath())) {
                 iterator.remove();
@@ -132,14 +178,17 @@ public class BookmarksData {
      * shown the two together; the screen outside it now does too.
      */
     public List<AppBookmark> getAllWithMarks(Context c) {
-        final List<AppBookmark> all = getAll(c);
+        final MovedBooks moved = new MovedBooks();
+        final List<AppBookmark> all = getAll(c, moved);
         try {
             for (AppAnnotation mark : AnnotationsData.get()
                                                      .all()) {
-                if (AppState.get().isShowOnlyAvailabeBooks && !isBookAvailable(mark.getPath())) {
+                final AppBookmark item = new BookmarksAdapter.Mark(mark, mark.getPath());
+                moved.follow(item);
+                if (AppState.get().isShowOnlyAvailabeBooks && !isBookAvailable(item.getPath())) {
                     continue;
                 }
-                all.add(new BookmarksAdapter.Mark(mark, mark.getPath()));
+                all.add(item);
             }
             Collections.sort(all, BY_TIME);
         } catch (Exception e) {
@@ -154,8 +203,8 @@ public class BookmarksData {
 
         try {
 
-            List<File> allFiles = AppProfile.getAllFiles(AppProfile.APP_BOOKMARKS_JSON);
-            for (File file : allFiles) {
+            final Set<String> seen = new HashSet<>();
+            for (File file : files()) {
                 LinkedJSONObject obj = IO.readJsonObject(file);
 
 
@@ -163,11 +212,16 @@ public class BookmarksData {
                 while (keys.hasNext()) {
                     final String next = keys.next();
 
+                    final LinkedJSONObject local = obj.optJSONObject(next);
+                    if (local == null) {
+                        continue; // not a bookmark: those after it still are
+                    }
                     AppBookmark appBookmark = new AppBookmark();
                     appBookmark.file = file;
-                    final LinkedJSONObject local = obj.getJSONObject(next);
                     Objects.loadFromJson(appBookmark, local);
-                    all.add(appBookmark);
+                    if (seen.add(identity(appBookmark))) {
+                        all.add(appBookmark);
+                    }
                 }
             }
         } catch (Exception e) {
@@ -192,23 +246,28 @@ public class BookmarksData {
     public List<AppBookmark> getBookmarksByBook(String path) {
 
         List<AppBookmark> all = new ArrayList<>();
+        final String name = ExtUtils.getFileName(path);
 
 
-        List<File> allFiles = AppProfile.getAllFiles(AppProfile.APP_BOOKMARKS_JSON);
-        for (File file : allFiles) {
+        final Set<Long> seen = new HashSet<>();
+        for (File file : files()) {
             LinkedJSONObject obj = IO.readJsonObject(file);
             try {
                 final Iterator<String> keys = obj.keys();
                 while (keys.hasNext()) {
                     final String next = keys.next();
 
+                    final LinkedJSONObject local = obj.optJSONObject(next);
+                    if (local == null) {
+                        continue; // not a bookmark: those after it still are
+                    }
                     AppBookmark appBookmark = new AppBookmark();
                     appBookmark.file = file;
-                    final LinkedJSONObject local = obj.getJSONObject(next);
                     Objects.loadFromJson(appBookmark, local);
-                    String path1 = ExtUtils.getFileName(path);
-                    String path2 = ExtUtils.getFileName(appBookmark.getPath());
-                    if (path1.equals(path2)) {
+                    // By the name as it was saved, not getPath(): that looks for the synced copy
+                    // on disk, which has the same name, and every bookmark of every book is read
+                    // here each time the bookmarks of one are shown
+                    if (name.equals(ExtUtils.getFileName(MyPath.toAbsolute(appBookmark.path))) && seen.add(appBookmark.t)) {
                         appBookmark.path = path;//update path
                         all.add(appBookmark);
                     }

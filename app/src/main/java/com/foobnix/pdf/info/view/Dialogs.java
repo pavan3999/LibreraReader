@@ -9,6 +9,9 @@ import android.content.DialogInterface;
 import android.content.DialogInterface.OnDismissListener;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -32,6 +35,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.core.graphics.ColorUtils;
 import androidx.fragment.app.FragmentActivity;
 
 import com.buzzingandroid.ui.HSVColorPickerDialog;
@@ -48,7 +52,6 @@ import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.android.utils.UI;
 import com.foobnix.android.utils.Vibro;
 import com.foobnix.android.utils.Views;
-import com.foobnix.android.utils.WebViewUtils;
 import com.foobnix.dao2.FileMeta;
 import com.foobnix.drive.GFile;
 import com.foobnix.hypen.HypenUtils;
@@ -755,7 +758,16 @@ public class Dialogs {
             TintUtil.setDrawableTint(pr.getIndeterminateDrawable().getCurrent(), textColor);
             TintUtil.setTintText(text, textColor);
 
-            view.setBackgroundColor(TintUtil.color);
+            // A panel of its own, as see-through as the reader's panels: the dialog's own sheet
+            // is taken away below, so the page shows through
+            final GradientDrawable panel = new GradientDrawable();
+            panel.setColor(ColorUtils.setAlphaComponent(TintUtil.readerPanelColor(), AppState.get().transparencyUI));
+            panel.setCornerRadius(Dips.dpToPx(16));
+            // On Ink a white sheet on white paper is ruled round in black
+            if (TintUtil.isInk()) {
+                panel.setStroke(Math.max(1, Dips.DP_1), Color.BLACK);
+            }
+            view.setBackground(panel);
 
             image.setOnClickListener(new OnClickListener() {
 
@@ -773,10 +785,9 @@ public class Dialogs {
 
             AlertDialog dialog = builder.show();
             dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            dialog.getWindow().setBackgroundDrawable(new InsetDrawable(new ColorDrawable(Color.TRANSPARENT),
+                                                                       Dips.dpToPx(24), 0, Dips.dpToPx(24), 0));
 
-            if (AppState.get().isExperimental) {
-                WebViewUtils.init(c);
-            }
             long time = System.currentTimeMillis();
             dialog.setOnDismissListener(new OnDismissListener() {
                 @Override
@@ -1167,9 +1178,9 @@ public class Dialogs {
         TintUtil.asLinkButton(add);
 
         final List<String> allTags = Tags2.getAllTags();
-        final List<String> fileTags = Tags2.getAllTagsByFile(file);
-
-        final Set<Integer> checked = new HashSet<>();
+        // The ticks as they are on screen, by the tag and not by its row: a new tag moves the rows,
+        // and a row not scrolled to yet has its tick all the same
+        final Set<String> checked = new LinkedHashSet<>(Tags2.getAllTagsByFile(file));
 
         final BaseItemLayoutAdapter<String> adapter = new BaseItemLayoutAdapter<String>(a, R.layout.tag_item, allTags) {
             @Override
@@ -1185,14 +1196,14 @@ public class Dialogs {
                     @Override
                     public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                         if (isChecked) {
-                            checked.add(position);
+                            checked.add(tagName);
                         } else {
-                            checked.remove(position);
+                            checked.remove(tagName);
                         }
                     }
                 });
 
-                text.setChecked(fileTags.contains(tagName));
+                text.setChecked(checked.contains(tagName));
 
                 ImageView delete = (ImageView) layout.findViewById(R.id.deleteTag);
                 // The cross in the colour links are drawn in.
@@ -1206,7 +1217,7 @@ public class Dialogs {
 
                             @Override
                             public void run() {
-                                checked.clear();
+                                checked.remove(tagName);
 
                                 Tags2.deleteTag(tagName);
 
@@ -1252,12 +1263,7 @@ public class Dialogs {
             builder.setPositiveButton(R.string.apply, new AlertDialog.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
-                    List<String> tags = new ArrayList<>();
-                    for (int i : checked) {
-                        tags.add(allTags.get(i));
-
-                    }
-                    Tags2.setTags(file,tags);
+                    Tags2.setTags(file, new ArrayList<>(checked));
 
                     if (refresh != null) {
                         refresh.run();
@@ -1274,11 +1280,7 @@ public class Dialogs {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
 
-                    List<String> tags = new ArrayList<>();
-                    for (int i : checked) {
-                        tags.add(allTags.get(i));
-                        Tags2.setTags(file,tags);
-                    }
+                    Tags2.setTags(file, new ArrayList<>(checked));
                     ExtUtils.openFile(a, new FileMeta(file.getPath()));
                 }
 

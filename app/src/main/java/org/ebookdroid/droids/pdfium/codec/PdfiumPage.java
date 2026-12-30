@@ -5,10 +5,13 @@ import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.PointF;
 import android.graphics.RectF;
+import android.util.Base64;
 
 import com.foobnix.android.utils.LOG;
+import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.model.AppState;
 import com.foobnix.pdf.info.AppsConfig;
+import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.pdf.info.model.AnnotationType;
 import com.foobnix.pdf.info.wrapper.MagicHelper;
 import com.foobnix.sys.TempHolder;
@@ -21,6 +24,7 @@ import org.ebookdroid.core.codec.CodecPage;
 import org.ebookdroid.core.codec.PageLink;
 import org.ebookdroid.droids.mupdf.codec.TextWord;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -41,6 +45,10 @@ public class PdfiumPage extends AbstractCodecPage {
     /** White, which is what MuPDF renders a page on when no background colour is asked for. */
     private static final int WHITE = 0xFFFFFFFF;
 
+    /** The longest side of a page converted to an image: 2 pixels per point, up to this. */
+    private static final int IMAGE_MAX_SIDE = 2000;
+    private static final int IMAGE_JPEG_QUALITY = 85;
+
     private final PdfiumDocument document;
 
     /** 1-based, as MuPdfPage counts pages. */
@@ -55,6 +63,8 @@ public class PdfiumPage extends AbstractCodecPage {
 
     /** The same page opened by MuPDF, created only when an annotation is asked for or written. */
     private volatile CodecPage annotPage;
+    /** The {@link PdfiumDocument#annotationsVersion()} {@link #annotPage} was opened at. */
+    private volatile int annotPageVersion;
 
     private PdfiumPage(final PdfiumDocument document, final int pageNumber, final PdfPage page,
                        final int width, final int height) {
@@ -136,7 +146,13 @@ public class PdfiumPage extends AbstractCodecPage {
         if (edited != null) {
             // The annotations the user has just drawn live in the MuPDF document, which PDFium
             // cannot see: that document draws the page until the book is reopened.
-            return edited.renderBitmap(width, height, pageSliceBounds, cache);
+            try {
+                return edited.renderBitmap(width, height, pageSliceBounds, cache);
+            } catch (RuntimeException e) {
+                // Opened again by another thread after an annotation changed, see annotations()
+                LOG.e(e);
+                return annotatedPage().renderBitmap(width, height, pageSliceBounds, cache);
+            }
         }
         return render(width, height, pageSliceBounds, true);
     }
@@ -145,7 +161,12 @@ public class PdfiumPage extends AbstractCodecPage {
     public BitmapRef renderBitmapSimple(final int width, final int height, final RectF pageSliceBounds) {
         final CodecPage edited = annotatedPage();
         if (edited != null) {
-            return edited.renderBitmapSimple(width, height, pageSliceBounds);
+            try {
+                return edited.renderBitmapSimple(width, height, pageSliceBounds);
+            } catch (RuntimeException e) {
+                LOG.e(e);
+                return annotatedPage().renderBitmapSimple(width, height, pageSliceBounds);
+            }
         }
         return render(width, height, pageSliceBounds, false);
     }
@@ -293,9 +314,14 @@ public class PdfiumPage extends AbstractCodecPage {
         TempHolder.lock.lock();
         try {
             if (isRecycled()) {
-                return new ArrayList<PageLink>();
+                // Not "no links": the page was closed, by another thread handed the same page
+                // object, before they were read. The caller reads them again from a page opened
+                // anew - an empty list would be kept, and the page would never have links.
+                return null;
             }
-            return PdfiumLinks.get(page, textPage(), transform());
+            final List<PageLink> links = PdfiumLinks.get(page, textPage(), transform());
+            PageLink.resolveByPrintedPage(links, this::getTextImpl, document::getPageCount);
+            return links;
         } catch (Throwable e) {
             LOG.e(e);
             return new ArrayList<PageLink>();
@@ -340,8 +366,37 @@ public class PdfiumPage extends AbstractCodecPage {
 
     @Override
     public String getPageHTMLWithImages() {
-        // PDFium has no way to hand out a page's images, so the export carries the text only.
-        return getPageHTML();
+        // PDFium has no way to hand out a page's images, so they are MuPDF's where there is one
+        final CodecPage images = annotations();
+        final String html = images != null ? images.getPageHTMLWithImages() : getPageHTML();
+        return TxtUtils.isEmpty(html) ? pageAsImageHtml() : html;
+    }
+
+    /**
+     * A page with nothing to extract - a scan, on a build without MuPDF - as one image, so that
+     * converting the book keeps the page rather than leaving it out.
+     *
+     * @return the image the way MuPDF writes one, or "" when the page could not be rendered
+     */
+    private String pageAsImageHtml() {
+        final float k = Math.min(IMAGE_MAX_SIDE, 2f * Math.max(actualWidth, actualHeight)) / Math.max(actualWidth, actualHeight);
+        final BitmapRef ref = render(Math.max(1, Math.round(actualWidth * k)), Math.max(1, Math.round(actualHeight * k)),
+                new RectF(0, 0, 1f, 1f), false);
+        if (ref == null) {
+            return "";
+        }
+        final Bitmap bitmap = ref.getBitmap();
+        try {
+            final ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+            bitmap.compress(Bitmap.CompressFormat.JPEG, IMAGE_JPEG_QUALITY, jpeg);
+            return ExtUtils.IMAGE_BEGIN + ExtUtils.IMAGE_JPEG_BASE64
+                    + Base64.encodeToString(jpeg.toByteArray(), Base64.NO_WRAP) + ExtUtils.IMAGE_END + "<br/>";
+        } catch (Throwable e) {
+            LOG.e(e);
+            return "";
+        } finally {
+            bitmap.recycle();
+        }
     }
 
     // ---------------------------------------------------------------- annotations
@@ -354,11 +409,27 @@ public class PdfiumPage extends AbstractCodecPage {
      */
     private CodecPage annotations() {
         CodecPage local = annotPage;
-        if (local != null) {
+        final int version = document.annotationsVersion();
+        if (local != null && annotPageVersion == version) {
             return local;
         }
         synchronized (this) {
+            if (annotPage != null && annotPageVersion != version) {
+                // Opened before the last annotation was written or erased, so it draws the page
+                // without it: the page is opened again. Rendering takes the same lock.
+                TempHolder.lock.lock();
+                try {
+                    final CodecPage stale = annotPage;
+                    annotPage = null;
+                    if (!stale.isRecycled()) {
+                        stale.recycle();
+                    }
+                } finally {
+                    TempHolder.lock.unlock();
+                }
+            }
             if (annotPage == null) {
+                annotPageVersion = version;
                 final CodecDocument doc = document.annotations();
                 if (doc == null) {
                     return null;
@@ -382,8 +453,118 @@ public class PdfiumPage extends AbstractCodecPage {
         return document.hasAnnotationChanges() ? annotations() : null;
     }
 
+    // ---------------------------------------------------------------- annotations through PDFium
+
+    /** The page's annotations as PDFium lists them, placed on the page as MuPDF places its own. */
+    private List<Annotation> nativeAnnotations() {
+        final List<Annotation> result = new ArrayList<Annotation>();
+        TempHolder.lock.lock();
+        try {
+            if (isRecycled()) {
+                return result;
+            }
+            final long pointer = PdfiumAnnots.pagePointer(page);
+            final float[] list = PdfiumAnnots.list(pointer);
+            if (list == null) {
+                return result;
+            }
+            for (int i = 0; i + 5 <= list.length; i += 5) {
+                final int index = i / 5;
+                final AnnotationType type = PdfiumAnnots.type((int) list[i]);
+                // PDF space has y going up, so the rectangle's top is the larger y
+                final RectF onPage = transform().toPageSpace(new RectF(list[i + 1], list[i + 2], list[i + 3], list[i + 4]));
+                transform().normalize(onPage);
+                String text = null;
+                if (type == AnnotationType.TEXT || type == AnnotationType.FREETEXT) {
+                    text = PdfiumAnnots.contents(pointer, index);
+                }
+                final Annotation annotation = new Annotation(onPage.left, onPage.top, onPage.right, onPage.bottom,
+                        type.ordinal(), (text == null ? "" : text).getBytes());
+                annotation.setIndex(index);
+                annotation.setPage(pageNumber);
+                annotation.setPageHandler(pageNumber);
+                result.add(annotation);
+            }
+        } catch (Throwable e) {
+            LOG.e(e);
+        } finally {
+            TempHolder.lock.unlock();
+        }
+        return result;
+    }
+
+    /** A page-space point in PDF space, written into out at offset. */
+    private void toPdf(final float x, final float y, final float[] out, final int offset) {
+        final float[] xy = new float[2];
+        transform().toPdfSpace(x, y, xy);
+        out[offset] = xy[0];
+        out[offset + 1] = xy[1];
+    }
+
+    private void addNativeInk(final float[] color, final PointF[][] points, final float width) {
+        int total = 0;
+        for (PointF[] stroke : points) {
+            total += stroke.length;
+        }
+        final float[] xy = new float[total * 2];
+        final int[] counts = new int[points.length];
+        int at = 0;
+        for (int s = 0; s < points.length; s++) {
+            counts[s] = points[s].length;
+            for (PointF p : points[s]) {
+                toPdf(p.x, p.y, xy, at);
+                at += 2;
+            }
+        }
+        TempHolder.lock.lock();
+        try {
+            if (!isRecycled() && PdfiumAnnots.addInk(PdfiumAnnots.pagePointer(page), xy, counts, color[0], color[1], color[2], width)) {
+                document.onNativeAnnotationChanged();
+            }
+        } catch (Throwable e) {
+            LOG.e(e);
+        } finally {
+            TempHolder.lock.unlock();
+        }
+    }
+
+    /**
+     * The quads come four corners each in the order the reader lists them - lower left, lower
+     * right, upper right, upper left, see VerticalModeController.underlineText - and go to PDFium
+     * in the order PDF's QuadPoints have them: upper left, upper right, lower left, lower right.
+     */
+    private static final int[] QUAD_ORDER = {3, 2, 0, 1};
+
+    private void addNativeMarkup(final PointF[] quadPoints, final AnnotationType type, final float[] color) {
+        final int subtype = PdfiumAnnots.markupSubtype(type);
+        if (subtype < 0 || quadPoints.length < 4) {
+            return;
+        }
+        final int count = quadPoints.length / 4;
+        final float[] quads = new float[count * 8];
+        for (int q = 0; q < count; q++) {
+            for (int k = 0; k < 4; k++) {
+                final PointF corner = quadPoints[q * 4 + QUAD_ORDER[k]];
+                toPdf(corner.x, corner.y, quads, q * 8 + k * 2);
+            }
+        }
+        TempHolder.lock.lock();
+        try {
+            if (!isRecycled() && PdfiumAnnots.addMarkup(PdfiumAnnots.pagePointer(page), subtype, quads, color[0], color[1], color[2])) {
+                document.onNativeAnnotationChanged();
+            }
+        } catch (Throwable e) {
+            LOG.e(e);
+        } finally {
+            TempHolder.lock.unlock();
+        }
+    }
+
     @Override
     public List<Annotation> getAnnotationsImpl() {
+        if (document.isNativeAnnotations()) {
+            return nativeAnnotations();
+        }
         final CodecPage annot = annotations();
         if (annot == null) {
             return new ArrayList<Annotation>();
@@ -393,6 +574,10 @@ public class PdfiumPage extends AbstractCodecPage {
 
     @Override
     public void addAnnotation(final float[] color, final PointF[][] points, final float width, final float alpha) {
+        if (document.isNativeAnnotations()) {
+            addNativeInk(color, points, width);
+            return;
+        }
         final CodecPage annot = annotations();
         if (annot == null) {
             LOG.d("PDFIUM! addAnnotation skipped, MuPDF could not open the document");
@@ -404,6 +589,10 @@ public class PdfiumPage extends AbstractCodecPage {
 
     @Override
     public void addMarkupAnnotation(final PointF[] quadPoints, final AnnotationType type, final float[] color) {
+        if (document.isNativeAnnotations()) {
+            addNativeMarkup(quadPoints, type, color);
+            return;
+        }
         final CodecPage annot = annotations();
         if (annot == null) {
             LOG.d("PDFIUM! addMarkupAnnotation skipped, MuPDF could not open the document");
@@ -415,9 +604,14 @@ public class PdfiumPage extends AbstractCodecPage {
 
     @Override
     public long getPageHandle() {
+        if (document.isNativeAnnotations()) {
+            // PDFium's annotations are changed on a page opened for the change, found by number
+            return pageNumber;
+        }
         // The handle identifies the page an annotation belongs to, and the annotations are
-        // MuPDF's, so it is MuPDF's handle that has to be reported.
-        final CodecPage annot = annotPage;
+        // MuPDF's, so it is MuPDF's handle that has to be reported - opening that page if it is
+        // not yet: paged mode opens a page just to erase on it, and 0 erases nothing.
+        final CodecPage annot = annotations();
         return annot == null ? 0 : annot.getPageHandle();
     }
 

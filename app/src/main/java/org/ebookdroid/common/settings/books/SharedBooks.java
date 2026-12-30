@@ -1,5 +1,7 @@
 package org.ebookdroid.common.settings.books;
 
+import android.os.Looper;
+
 import com.foobnix.android.utils.IO;
 import com.foobnix.android.utils.LOG;
 import com.foobnix.android.utils.Objects;
@@ -15,12 +17,16 @@ import org.librera.LinkedJSONObject;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Set;
+import java.util.HashSet;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public class SharedBooks {
 
@@ -37,24 +43,27 @@ public class SharedBooks {
 
         // Only the books whose bar has actually moved are written back: the whole shelf was
         // being rewritten row by row on every refresh, for a handful of changes at most.
-        final List<FileMeta> changed = new ArrayList<>();
+        final List<AppDB.Progress> changed = new ArrayList<>();
         for (FileMeta meta : list) {
             try {
-                AppBook book = SharedBooks.load(meta.getPath());
+                // Just read from every file: a book with no record in them is not looked for
+                // again, file by file, as load() would
+                AppBook book = cache.get(ExtUtils.getFileName(meta.getPath()));
+                if (book == null) {
+                    book = keysOnDisk.contains(ExtUtils.getFileName(meta.getPath())) ? SharedBooks.load(meta.getPath())
+                            : new AppBook(meta.getPath());
+                }
                 final Float was = meta.getIsRecentProgress();
                 final Long wasTime = meta.getIsRecentTime();
-                meta.setIsRecentProgress(book.p);
-                if (updateTime) {
-                    meta.setIsRecentTime(book.t);
-                }
-                if (was == null || was != book.p || (updateTime && (wasTime == null || wasTime != book.t))) {
-                    changed.add(meta);
+                if (was == null || was != book.getPercent() || (updateTime && (wasTime == null || wasTime != book.t))) {
+                    changed.add(new AppDB.Progress(meta, was, book.getPercent(), book.t));
                 }
             } catch (Exception e) {
                 LOG.e(e);
             }
         }
-        AppDB.get().updateAll(changed);
+        // Only the position goes in: the rest of the row may have changed since it was loaded
+        AppDB.get().writeProgress(changed, updateTime);
         long b = System.currentTimeMillis() - a;
         LOG.d("updateProgress-time:", list.size(), changed.size(), b / 1000.0);
     }
@@ -104,6 +113,9 @@ public class SharedBooks {
         return true;
     }
 
+    /** Every book the progress files had a record of when {@link #preloadAll} last read them. */
+    private static volatile Set<String> keysOnDisk = Collections.emptySet();
+
     /** When each progress file was last read, so an unchanged one is not read again. */
     private static final Map<String, Long> lastRead = new ConcurrentHashMap<>();
 
@@ -133,11 +145,13 @@ public class SharedBooks {
 
         final Map<String, List<AppBook>> records = new HashMap<>();
         final Map<String, AppBook> ours = new HashMap<>();
+        final Set<String> keys = new HashSet<>();
 
         for (File file : files) {
             final boolean isThisDevice = file.equals(AppProfile.syncProgress);
             final LinkedJSONObject obj = IO.readJsonObject(file);
             for (String key : obj.keySet()) {
+                keys.add(key);
                 final AppBook book = load(obj, key);
                 if (TxtUtils.isEmpty(book.path)) {
                     continue;
@@ -171,6 +185,7 @@ public class SharedBooks {
             }
             cache.put(entry.getKey(), merged);
         }
+        keysOnDisk = keys;
         LOG.d("SharedBooks-preloadAll", cache.size());
     }
 
@@ -225,11 +240,53 @@ public class SharedBooks {
             return;
         }
         try {
-            final AppBook book = load(path);
+            writeRow(path, load(path).getPercent());
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+    }
+
+    /** The rows' own thread: in the order they were asked for, and behind nothing slower. */
+    private static final ExecutorService rows = Executors.newSingleThreadExecutor(r -> new Thread(r, "@T ProgressRows"));
+
+    /**
+     * The same, not waited for. The reader asks this on the main thread at every page turn and as
+     * it leaves the screen, and there a database busy with a library scan, or storage slow to
+     * write, froze the app (ANR in saveCurrentPageAsync, 10.2.51). The position is taken now.
+     */
+    public static void syncToDbInBackground(AppBook book) {
+        if (book == null || TxtUtils.isEmpty(book.path)) {
+            return;
+        }
+        final String path = book.path;
+        final float progress = book.getPercent();
+        rows.execute(() -> writeRow(path, progress));
+    }
+
+    /**
+     * Waits a moment for the rows still being written: a shelf read as the reader closes would
+     * show the position before. Not on the main thread, which goes on without waiting.
+     */
+    public static void awaitRows() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return;
+        }
+        try {
+            rows.submit(() -> {
+            }).get(1, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+    }
+
+    private static void writeRow(String path, float progress) {
+        try {
             final FileMeta meta = AppDB.get().getOrCreate(path);
-            meta.setIsRecentProgress(book.p);
+            meta.setIsRecentProgress(progress);
             AppDB.get().update(meta);
-            LOG.d("SharedBooks-syncToDb", path, book.p);
+            LOG.d("SharedBooks-syncToDb", path, progress);
         } catch (Exception e) {
             LOG.e(e);
         }
@@ -255,6 +312,18 @@ public class SharedBooks {
         }
     }
 
+    /**
+     * The pages the book was laid out in when last read here, 0 if it never was. Only what is
+     * already held: a book card asks on the main thread, and the list loads every record first.
+     */
+    public static int pagesRead(String path) {
+        if (path == null) {
+            return 0;
+        }
+        final AppBook book = cache.get(ExtUtils.getFileName(path));
+        return book != null ? book.pc : 0;
+    }
+
     public static AppBook load(String fileName) {
         LOG.d("SharedBooks-load", fileName);
 
@@ -272,6 +341,14 @@ public class SharedBooks {
         }
 
         AppBook res = new AppBook(fileName);
+        // No record of it in the files, as they were when all of them were read: a book never
+        // opened. The scan asks this for every book in the library, and each one cost a parse of
+        // every device's progress file.
+        if (!keysOnDisk.contains(key) && !lastRead.isEmpty()
+                && !hasChangedOnDisk(AppProfile.getAllFiles(AppProfile.APP_PROGRESS_JSON))) {
+            cache.put(key, res);
+            return res;
+        }
         AppBook original = null;
 
         for (File file : AppProfile.getAllFiles(AppProfile.APP_PROGRESS_JSON)) {
@@ -365,7 +442,7 @@ public class SharedBooks {
             return;
         }
 
-        if (bs.p > 1 || bs.p < 0) {
+        if (bs.p < 0 || (bs.p > 1 && !bs.isPageNumber())) {
             bs.p = 0;
         }
 
@@ -411,15 +488,39 @@ public class SharedBooks {
                 batch = new LinkedHashMap<>(pending);
                 pending.clear();
             }
+            boolean ok = false;
             try {
                 final LinkedJSONObject obj = IO.readJsonObject(AppProfile.syncProgress);
                 for (Map.Entry<String, LinkedJSONObject> entry : batch.entrySet()) {
                     obj.put(entry.getKey(), entry.getValue());
                 }
-                IO.writeObjSync(AppProfile.syncProgress, obj);
-                LOG.d("SharedBooks-flush", batch.keySet());
+                ok = IO.writeObjSync(AppProfile.syncProgress, obj);
+                LOG.d("SharedBooks-flush", ok ? "written" : "failed", batch.keySet());
             } catch (Exception e) {
                 LOG.e(e);
+            }
+            if (!ok) {
+                keepForTheNextWrite(batch);
+            }
+        }
+    }
+
+    /**
+     * A write that failed - storage full, the file or its folder not writable for a moment -
+     * left the old positions on disk, while each book's content was already marked written. A
+     * save of the same page again was then skipped as unchanged, and the old position stayed
+     * for good: back to it after a restart, and on every other device. The records go back to
+     * wait for the next write, and the books are no longer taken as written.
+     */
+    private static void keepForTheNextWrite(Map<String, LinkedJSONObject> batch) {
+        synchronized (pending) {
+            for (Map.Entry<String, LinkedJSONObject> entry : batch.entrySet()) {
+                // A save since then has a newer record of the book waiting, and it marked that
+                // one as written itself
+                if (!pending.containsKey(entry.getKey())) {
+                    pending.put(entry.getKey(), entry.getValue());
+                    written.remove(entry.getKey());
+                }
             }
         }
     }

@@ -6,6 +6,7 @@ import com.foobnix.android.utils.Objects;
 import com.foobnix.ext.CacheZipUtils;
 import com.foobnix.model.AppAnnotation;
 import com.foobnix.model.AppProfile;
+import com.foobnix.model.MyPath;
 
 import org.librera.LinkedJSONObject;
 
@@ -48,6 +49,13 @@ public class AnnotationsData {
         final File file = annotation.file != null ? annotation.file : AppProfile.syncAnnotations;
         try {
             final LinkedJSONObject obj = IO.readJsonObject(file);
+            // A mark made in another book at the same moment is not this one
+            final String book = ExtUtils.getFileName(MyPath.toAbsolute(annotation.path));
+            for (LinkedJSONObject there = obj.optJSONObject("" + annotation.t); there != null
+                    && !book.equals(ExtUtils.getFileName(MyPath.toAbsolute(there.optString("path"))));
+                 there = obj.optJSONObject("" + annotation.t)) {
+                annotation.t++;
+            }
             obj.put("" + annotation.t, Objects.toJSONObject(annotation));
             IO.writeObjSync(file, obj);
             LOG.d("AnnotationsData add", annotation, file.getName());
@@ -56,20 +64,14 @@ public class AnnotationsData {
         }
     }
 
-    /** Removes a mark from the device file it was read from. */
+    /** Removes a mark, from every device's file that holds it. */
     public void remove(final AppAnnotation annotation) {
         if (annotation == null) {
             return;
         }
         final File file = annotation.file != null ? annotation.file : AppProfile.syncAnnotations;
-        try {
-            final LinkedJSONObject obj = IO.readJsonObject(file);
-            obj.remove("" + annotation.t);
-            IO.writeObjSync(file, obj);
-            LOG.d("AnnotationsData remove", annotation, file.getName());
-        } catch (Exception e) {
-            LOG.e(e);
-        }
+        BookmarksData.removeEverywhere(AppProfile.APP_ANNOTATIONS_JSON, file, annotation.t, annotation.path);
+        LOG.d("AnnotationsData remove", annotation, file.getName());
     }
 
     /**
@@ -91,8 +93,12 @@ public class AnnotationsData {
                 final Iterator<String> keys = obj.keys();
                 while (keys.hasNext()) {
                     final String key = keys.next();
+                    final LinkedJSONObject mark = obj.optJSONObject(key);
+                    if (mark == null) {
+                        continue; // not a mark: those after it still are
+                    }
                     final AppAnnotation annotation = new AppAnnotation();
-                    Objects.loadFromJson(annotation, obj.getJSONObject(key));
+                    Objects.loadFromJson(annotation, mark);
                     if (annotation.path == null) {
                         continue;
                     }
@@ -133,8 +139,12 @@ public class AnnotationsData {
                 final Iterator<String> keys = obj.keys();
                 while (keys.hasNext()) {
                     final String key = keys.next();
+                    final LinkedJSONObject mark = obj.optJSONObject(key);
+                    if (mark == null) {
+                        continue; // not a mark: those after it still are
+                    }
                     final AppAnnotation annotation = new AppAnnotation();
-                    Objects.loadFromJson(annotation, obj.getJSONObject(key));
+                    Objects.loadFromJson(annotation, mark);
                     if (annotation.path == null) {
                         continue;
                     }

@@ -5,12 +5,14 @@
  *      Author: Cool
  */
 
+#include <string>
 #include <jni.h>
 #include <stdlib.h>
 #include <DjvuDroidTrace.h>
 #include <ddjvuapi.h>
 #include <miniexp.h>
 #include <string.h>
+#include <unistd.h>
 
 /*JNI BITMAP API */
 
@@ -19,6 +21,10 @@
 
 void ThrowError(JNIEnv* env, const char* msg)
 {
+    // A document with several errors queues several messages, and every one of them comes
+    // here: the first stays the one thrown. FindClass with an exception pending aborts the app.
+    if (env->ExceptionCheck())
+        return;
     jclass exceptionClass = env->FindClass("java/lang/RuntimeException");
     if (!exceptionClass)
         return;
@@ -163,8 +169,43 @@ jint* get_djvu_hyperlink_area(ddjvu_pageinfo_t *page_info, miniexp_t sexp, int &
     return array;
 }
 
+/*
+ * A link within the book, "#..." - to a page by its id, file name or title, as the contents
+ * resolve theirs ("#p0012.djvu", "#chapter2", "#xii"), by its number ("#12"), or by pages
+ * ahead or back ("#+1", "#-2") - as "#<page from 1>". Left as it is when no page is found.
+ */
+static void djvu_resolve_internal_link(ddjvu_document_t* djvu_document, int page, const char* url,
+                                       char* out, size_t outSize)
+{
+    snprintf(out, outSize, "%s", url);
+    if (!url || url[0] != '#' || !url[1])
+    {
+        return;
+    }
+    const char* name = url + 1;
+    int target = -1;
+    if (name[0] == '+' || name[0] == '-')
+    {
+        char* end = 0;
+        long delta = strtol(name, &end, 10);
+        if (end != name && !*end)
+        {
+            target = page + (int) delta;
+        }
+    }
+    else
+    {
+        target = ddjvu_document_search_pageno(djvu_document, name);
+    }
+    int count = ddjvu_document_get_pagenum(djvu_document);
+    if (target >= 0 && (count <= 0 || target < count))
+    {
+        snprintf(out, outSize, "#%d", target + 1);
+    }
+}
+
 jobject get_djvu_hyperlink_mapping(JNIEnv *jenv, ddjvu_document_t* djvu_document, ddjvu_pageinfo_t *page_info,
-                                   miniexp_t sexp)
+                                   miniexp_t sexp, int page)
 {
     miniexp_t iter;
     const char *url, *url_target;
@@ -247,7 +288,9 @@ jobject get_djvu_hyperlink_mapping(JNIEnv *jenv, ddjvu_document_t* djvu_document
     jintArray points = jenv->NewIntArray(len);
     jenv->SetIntArrayRegion(points, 0, len, data);
 
-    jstring jstr = jenv->NewStringUTF(url);
+    char resolved[4128];
+    djvu_resolve_internal_link(djvu_document, page, url, resolved, sizeof(resolved));
+    jstring jstr = jenv->NewStringUTF(resolved);
 
     DEBUG_PRINT("DjvuLibre: Hyperlink url: %s len: %d", url, len);
 
@@ -268,7 +311,7 @@ jobject get_djvu_hyperlink_mapping(JNIEnv *jenv, ddjvu_document_t* djvu_document
 
 }
 
-jobject djvu_links_get_links(JNIEnv *jenv, ddjvu_document_t* djvu_document, jint page)
+jobject djvu_links_get_links(JNIEnv *jenv, ddjvu_document_t* djvu_document, jint page, jlong contextHandle)
 {
 
     DEBUG_PRINT("djvu_links_get_links %d", page);
@@ -279,9 +322,32 @@ jobject djvu_links_get_links(JNIEnv *jenv, ddjvu_document_t* djvu_document, jint
 
     jobject arrayList = NULL;
 
-    page_annotations = ddjvu_document_get_pageanno(djvu_document, page);
+    // Not read yet, the annotations are a placeholder with no links in it: an indirect book
+    // reads them from the page's own file, and its links were lost. Up to 2 s for them - not
+    // the wait for a message the other reads do, which a file that never comes would never end
+    for (int i = 0; (page_annotations = ddjvu_document_get_pageanno(djvu_document, page)) == miniexp_dummy; i++)
+    {
+        if (i >= 200)
+        {
+            return NULL;
+        }
+        // The messages are left to the reads that wait for them
+        usleep(10000);
+    }
 
-    ddjvu_document_get_pageinfo(djvu_document, page, &page_info);
+    ddjvu_status_t info_status;
+    for (int i = 0; (info_status = ddjvu_document_get_pageinfo(djvu_document, page, &page_info)) < DDJVU_JOB_OK && i < 200; i++)
+    {
+        usleep(10000);
+    }
+    if (info_status != DDJVU_JOB_OK)
+    {
+        if (page_annotations)
+        {
+            ddjvu_miniexp_release(djvu_document, page_annotations);
+        }
+        return NULL;
+    }
 
     if (page_annotations)
     {
@@ -307,7 +373,7 @@ jobject djvu_links_get_links(JNIEnv *jenv, ddjvu_document_t* djvu_document, jint
 
             for (iter = hyperlinks; *iter; ++iter)
             {
-                jobject hl = get_djvu_hyperlink_mapping(jenv, djvu_document, &page_info, *iter);
+                jobject hl = get_djvu_hyperlink_mapping(jenv, djvu_document, &page_info, *iter, page);
                 if (hl)
                     jenv->CallBooleanMethod(arrayList, alAddMethodId, hl);
                 //jenv->DeleteLocalRef(hl);
@@ -328,7 +394,10 @@ extern "C" jlong Java_org_ebookdroid_droids_djvu_codec_DjvuDocument_open(JNIEnv 
     ddjvu_document_t* doc = ddjvu_document_create_by_filename((ddjvu_context_t*) (contextHandle), fileNameString, FALSE);
     env->ReleaseStringUTFChars(fileName, fileNameString);
     if (!doc)
+    {
         ThrowError(env, "DJVU file not found or corrupted.");
+        return 0;
+    }
 
     ddjvu_fileinfo_t info;
     while(ddjvu_document_get_fileinfo(doc, 0, &info) < DDJVU_JOB_OK)
@@ -347,10 +416,11 @@ extern "C" jlong Java_org_ebookdroid_droids_djvu_codec_DjvuDocument_getPage(JNIE
 }
 
 extern "C" jobject Java_org_ebookdroid_droids_djvu_codec_DjvuPage_getPageLinks(JNIEnv *env, jclass cls,
-                                                                                 jlong docHandle, jint pageNumber)
+                                                                                 jlong docHandle, jint pageNumber,
+                                                                                 jlong contextHandle)
 {
     DEBUG_PRINT("getPageLinks num: %d", pageNumber);
-    return djvu_links_get_links(env, (ddjvu_document_t*) docHandle, pageNumber);
+    return djvu_links_get_links(env, (ddjvu_document_t*) docHandle, pageNumber, contextHandle);
 }
 
 class SearchHelper
@@ -445,6 +515,12 @@ extern "C" jobject Java_org_ebookdroid_droids_djvu_codec_DjvuPage_getPageText(JN
         waitAndHandleMessages(jenv, contextHandle);
     }
 
+    // The helper looks classes up, which cannot be done with a decoding error pending
+    if (jenv->ExceptionCheck())
+    {
+        return NULL;
+    }
+
     if (r == miniexp_nil || !miniexp_consp(r))
     {
         // DEBUG_PRINT("getPageLinks(%d): no text on page", pageNumber);
@@ -483,6 +559,12 @@ extern "C" jint Java_org_ebookdroid_droids_djvu_codec_DjvuDocument_getPageInfo(J
     while ((r = ddjvu_document_get_pageinfo((ddjvu_document_t*) docHandle, pageNumber, &info)) < DDJVU_JOB_OK)
     {
         waitAndHandleMessages(env, contextHandle);
+    }
+
+    // The helper looks classes up, which cannot be done with a decoding error pending
+    if (env->ExceptionCheck())
+    {
+        return -1;
     }
 
     CodecPageInfoHelper h(env);
@@ -551,19 +633,33 @@ extern "C" jboolean Java_org_ebookdroid_droids_djvu_codec_DjvuPage_renderPage(JN
     ddjvu_format_set_row_order(pixelFormat, TRUE);
     ddjvu_format_set_y_direction(pixelFormat, TRUE);
 
-    char *pBuffer = (char *) env->GetPrimitiveArrayCritical(buffer, 0);
-
     while (ddjvu_page_decoding_status(page) < DDJVU_JOB_OK)
     {
-       
+
         DEBUG_WRITE("Rendering status 1 ... ");
-        waitAndHandleMessages(env, contextHandle);        
+        waitAndHandleMessages(env, contextHandle);
         DEBUG_WRITE("Rendering status 2 ... ");
     }
 
+    // Rendered into memory of its own and copied into the array after, in about a millisecond.
+    // Holding the array (GetPrimitiveArrayCritical) for the whole render, 20-70 ms a tile, kept
+    // the garbage collector waiting, and every thread that needed it: the reader froze tile after
+    // tile while a zoom or a scroll decoded ("JNI critical lock held for 65ms" in the log).
+    const jsize pixels = targetWidth * targetHeight;
+    jint *pBuffer = (jint *) malloc((size_t) pixels * sizeof(jint));
+    if (pBuffer == NULL)
+    {
+        ddjvu_format_release(pixelFormat);
+        return JNI_FALSE;
+    }
+
     jboolean result = ddjvu_page_render(page, (ddjvu_render_mode_t) rendermode, &pageRect, &targetRect, pixelFormat,
-        targetWidth * 4, pBuffer);
-    env->ReleasePrimitiveArrayCritical(buffer, pBuffer, 0);
+        targetWidth * 4, (char *) pBuffer);
+    if (result)
+    {
+        env->SetIntArrayRegion(buffer, 0, pixels, pBuffer);
+    }
+    free(pBuffer);
 
     ddjvu_format_release(pixelFormat);
     return result;
@@ -701,20 +797,23 @@ extern "C" jstring Java_org_ebookdroid_droids_djvu_codec_DjvuDocument_getMetaKey
         	miniexp_t *iter =  NULL;
 
 
-        	char result[2024];
-        	strcpy(result, "");
+        	// As long as the book's keys make it: their names and number are the book's own, and
+        	// a fixed buffer was overrun by them
+        	std::string result;
 
-        	for (iter = keys; *iter; ++iter)
+        	for (iter = keys; iter && *iter; ++iter)
         	{
         		const char* item = miniexp_to_name(iter[0]);
                 DEBUG_PRINT("getMetaKeys %s",item);
-                strcat(result, item);
-                strcat(result, ",");
+                if (item) {
+                    result += item;
+                    result += ",";
+                }
 
 			}
         	free(keys);
 
-        	return env->NewStringUTF(result);
+        	return env->NewStringUTF(result.c_str());
         }
 
     return NULL;

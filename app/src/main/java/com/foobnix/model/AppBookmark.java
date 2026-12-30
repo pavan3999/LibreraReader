@@ -3,6 +3,7 @@ package com.foobnix.model;
 import com.foobnix.android.utils.LOG;
 
 import java.io.File;
+import java.util.List;
 
 public class AppBookmark implements MyPath.RelativePath {
     public String path;
@@ -14,6 +15,9 @@ public class AppBookmark implements MyPath.RelativePath {
     public boolean isF = false;
 
     transient public File file;
+
+    /** The Library books of the same name, when the book is not where the bookmark was made. */
+    transient public List<String> movedTo;
 
     public AppBookmark() {
 
@@ -37,12 +41,18 @@ public class AppBookmark implements MyPath.RelativePath {
         return text;
     }
 
+    /** Made on another device the book may be elsewhere there: here it is the synced copy. */
     public String getPath() {
-        return MyPath.toAbsolute(path);
+        return MyPath.getSyncPath(MyPath.toAbsolute(path));
     }
 
     public void setPath(String path) {
         this.path = MyPath.toRelative(path);
+    }
+
+    /** The exact place in the book, where there is one: only a mark knows it. */
+    public String getLocation() {
+        return null;
     }
 
     public float getPercent() {

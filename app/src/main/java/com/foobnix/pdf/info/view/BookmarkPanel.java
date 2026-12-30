@@ -1,8 +1,10 @@
 package com.foobnix.pdf.info.view;
 
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.View;
 import android.view.View.OnLongClickListener;
@@ -27,7 +29,7 @@ import java.util.List;
 
 public class BookmarkPanel {
 
-    private static final int SIZE = Dips.DP_40;
+    private static final int SIZE = Dips.DP_32;
 
     public static void showPagesHelper(final LinearLayout pageshelper, final View musicButtonPanel,
                                        final DocumentController dc, final ImageView pagesBookmark,
@@ -36,35 +38,32 @@ public class BookmarkPanel {
         if (dc == null) {
             return;
         }
-        int colorWhite = ColorUtils.setAlphaComponent(Color.WHITE,50);
-
-        if (AppState.get().isShowBookmarsPanelInMusicMode && dc.isMusicianMode()) {
-            musicButtonPanel.setVisibility(View.VISIBLE);
-        } else if (AppState.get().isShowBookmarsPanelInBookMode && dc.isBookMode()) {
-            musicButtonPanel.setVisibility(View.VISIBLE);
-        } else if (AppState.get().isShowBookmarsPanelInScrollMode && dc.isScrollMode()) {
-            musicButtonPanel.setVisibility(View.VISIBLE);
-        } else {
+        // With the panels up the bookmarks step aside: they would stand under the bars
+        if (AppState.get().isEditMode) {
             musicButtonPanel.setVisibility(View.GONE);
             return;
         }
 
+        // The bookmarks, and the button that adds one, are shown only in the modes they are
+        // asked for in
+        final boolean listShown = AppState.get().isShowBookmarsPanelInMusicMode && dc.isMusicianMode()
+                || AppState.get().isShowBookmarsPanelInBookMode && dc.isBookMode()
+                || AppState.get().isShowBookmarsPanelInScrollMode && dc.isScrollMode();
+        if (!listShown) {
+            musicButtonPanel.setVisibility(View.GONE);
+            return;
+        }
+        musicButtonPanel.setVisibility(View.VISIBLE);
 
-        // Everything in this panel stands on the page rather than on a bar, so it is drawn in
-        // the colour the reading marks are - the theme colour the bars are filled with is
-        // barely there against the page itself.
+
+        // Each bookmark stands on the page as the panels' own buttons do: a round of the panels'
+        // colour, as see-through as they are, with their text colour on it
         final int bookmarkColor = MagicHelper.getTextOrIconColor();
         TintUtil.setTintImageNoAlpha(pagesBookmark, bookmarkColor);
-        pagesBookmark.setBackgroundResource(R.drawable.bg_border_ltgray_dash);
-        GradientDrawable pagesBookmarkShape = TintUtil.setStrokeColorWithDash(pagesBookmark, bookmarkColor);
-        if (pagesBookmarkShape != null) {
-            pagesBookmarkShape.setColor(colorWhite);
-        }
-
-
-
-
-        pagesBookmark.setPadding(Dips.DP_10, Dips.DP_10, Dips.DP_10, Dips.DP_10);
+        pagesBookmark.setBackground(panelRound(dc.isMusicianMode()));
+        pagesBookmark.setPadding(Dips.DP_8, Dips.DP_8, Dips.DP_8, Dips.DP_8);
+        pagesBookmark.getLayoutParams().width = pagesBookmark.getLayoutParams().height = SIZE;
+        pagesBookmark.requestLayout();
 
         List<AppBookmark> all = BookmarksData.get().getBookmarksByBook(dc.getCurrentBook());
         for (final AppBookmark appBookmark : all) {
@@ -86,15 +85,10 @@ public class BookmarkPanel {
 
             t.setSingleLine();
             t.setGravity(Gravity.CENTER);
-            t.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-            t.setTextSize(16);
-            t.setBackgroundResource(R.drawable.bg_border_ltgray_dash);
+            t.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
+            t.setTextSize(14);
+            t.setBackground(panelRound(dc.isMusicianMode()));
             t.setTextColor(bookmarkColor);
-
-            GradientDrawable shape = TintUtil.setStrokeColorWithDash(t, bookmarkColor);
-            if (shape != null) {
-                shape.setColor(colorWhite);
-            }
 
 
             t.setOnClickListener(new View.OnClickListener() {
@@ -111,7 +105,7 @@ public class BookmarkPanel {
                         dc.floatingBookmark = null;
                     }
 
-                    dc.onGoToPage(dc.getBookmarkPage(appBookmark));
+                    dc.goToBookmark(appBookmark, () -> { });
                 }
             });
             t.setOnLongClickListener(new OnLongClickListener() {
@@ -135,17 +129,28 @@ public class BookmarkPanel {
                     return true;
                 }
             });
-            if (AppState.get().isShowBookmarsPanelText && !isQuick) {
-                t.setPadding(Dips.DP_8, Dips.DP_2, Dips.DP_8, Dips.DP_2);
-                t.setMinWidth(SIZE);
-                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, SIZE);
-                params.leftMargin = Dips.DP_3;
-                pageshelper.addView(t, params);
-            } else {
-                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(SIZE, SIZE);
-                params.leftMargin = Dips.DP_3;
-                pageshelper.addView(t, params);
-            }
+            // A circle, or a pill where the page number or the text needs more room; spaced
+            // as the buttons in the bar above are
+            t.setPadding(Dips.DP_8, 0, Dips.DP_8, 0);
+            t.setMinWidth(SIZE);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, SIZE);
+            params.leftMargin = pageshelper.getChildCount() == 0 ? 0 : Dips.DP_4;
+            pageshelper.addView(t, params);
         }
+    }
+
+    /**
+     * A pill - a circle when as wide as tall - of the panels' colour, or in musician's mode of
+     * the colour chosen in its settings, answering a press.
+     */
+    private static RippleDrawable panelRound(boolean musician) {
+        final GradientDrawable fill = new GradientDrawable();
+        final int color = musician ? MagicHelper.getMusicColor() : TintUtil.readerPanelColor();
+        fill.setColor(ColorUtils.setAlphaComponent(color, AppState.get().transparencyUI));
+        fill.setCornerRadius(SIZE / 2f);
+        final GradientDrawable mask = new GradientDrawable();
+        mask.setColor(Color.WHITE);
+        mask.setCornerRadius(SIZE / 2f);
+        return new RippleDrawable(ColorStateList.valueOf(Color.parseColor("#3c888888")), fill, mask);
     }
 }

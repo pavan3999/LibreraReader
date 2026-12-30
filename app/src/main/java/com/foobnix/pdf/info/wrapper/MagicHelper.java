@@ -10,6 +10,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.ColorDrawable;
@@ -26,6 +27,7 @@ import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.model.AppState;
 import com.foobnix.pdf.info.AppsConfig;
 import com.foobnix.pdf.info.IMG;
+import com.foobnix.pdf.info.TintUtil;
 import com.foobnix.pdf.info.model.BookCSS;
 
 import java.io.ByteArrayInputStream;
@@ -333,6 +335,29 @@ public class MagicHelper {
         return updateWithBackground(bitmap, getTransparencyInt(), getBackgroundImage());
     }
 
+    /**
+     * A part of a page with the book's background under it as the whole page has it: the part
+     * of the background that lies under that part, not the whole background squeezed into it.
+     *
+     * @param part the part of the page, in fractions of it
+     */
+    public static Bitmap updateWithBackground(Bitmap bitmap, RectF part) {
+        final Bitmap bgBitmap = getBackgroundImage();
+        if (bgBitmap == null || bgBitmap.isRecycled()) {
+            return bitmap;
+        }
+        final Paint p = new Paint();
+        p.setAlpha(getTransparencyInt());
+        final Bitmap result = Bitmap.createBitmap(bitmap.getWidth(), bitmap.getHeight(), bitmap.getConfig());
+        final Canvas canvas = new Canvas(result);
+        final Rect src = new Rect(Math.round(part.left * bgBitmap.getWidth()), Math.round(part.top * bgBitmap.getHeight()),
+                                  Math.round(part.right * bgBitmap.getWidth()), Math.round(part.bottom * bgBitmap.getHeight()));
+        canvas.drawBitmap(bgBitmap, src, new Rect(0, 0, result.getWidth(), result.getHeight()), new Paint(Paint.FILTER_BITMAP_FLAG));
+        canvas.drawBitmap(bitmap, 0, 0, p);
+        bitmap.recycle();
+        return result;
+    }
+
     public static Bitmap updateWithBackground(Bitmap bitmap, int alpha, Bitmap bgBitmap) {
         Paint p = new Paint();
         p.setAlpha(alpha);
@@ -417,6 +442,60 @@ public class MagicHelper {
         }
 
         return AppState.get().isDayNotInvert ? AppState.get().colorDayBg : AppState.get().colorNigthBg;
+    }
+
+    /**
+     * The paint for the line under a link of a PDF or DjVu page. Elsewhere a faint blue (yellow
+     * at night) line; on Ink a solid dark one: e-paper shows the faint line as white.
+     */
+    public static void setLinkPaint(final Paint paint) {
+        if (AppState.get().appTheme == AppState.THEME_INK) {
+            paint.setColor(AppState.get().isDayNotInvert ? Color.DKGRAY : Color.LTGRAY);
+            paint.setAlpha(255);
+        } else {
+            paint.setColor(AppState.get().isDayNotInvert ? Color.BLUE : Color.YELLOW);
+            paint.setAlpha(60);
+        }
+    }
+
+    private static final Paint inkPageEdge = new Paint();
+
+    static {
+        inkPageEdge.setStyle(Paint.Style.STROKE);
+        inkPageEdge.setStrokeWidth(Math.max(1, Dips.dpToPx(1)));
+    }
+
+    /**
+     * On Ink, a page's outline where it ends inside the screen: the surround around the page is
+     * near white, and e-paper shows it as white, so a page and the next ran into each other.
+     * Edges at the screen's edge or past it are left out.
+     *
+     * @param page the page, in the canvas's own (screen) coordinates
+     * @param view the part of the canvas on screen
+     */
+    public static void drawInkPageEdges(final Canvas canvas, final RectF page, final Rect view) {
+        if (AppState.get().appTheme != AppState.THEME_INK || canvas == null || page == null || view == null) {
+            return;
+        }
+        inkPageEdge.setColor(AppState.get().isDayNotInvert ? Color.GRAY : Color.DKGRAY);
+        final float half = inkPageEdge.getStrokeWidth() / 2;
+        final float left = Math.max(page.left, view.left), right = Math.min(page.right, view.right);
+        final float top = Math.max(page.top, view.top), bottom = Math.min(page.bottom, view.bottom);
+        if (right <= left || bottom <= top) {
+            return;
+        }
+        if (page.left - half > view.left) {
+            canvas.drawLine(page.left - half, top, page.left - half, bottom, inkPageEdge);
+        }
+        if (page.right + half < view.right) {
+            canvas.drawLine(page.right + half, top, page.right + half, bottom, inkPageEdge);
+        }
+        if (page.top - half > view.top) {
+            canvas.drawLine(left, page.top - half, right, page.top - half, inkPageEdge);
+        }
+        if (page.bottom + half < view.bottom) {
+            canvas.drawLine(left, page.bottom + half, right, page.bottom + half, inkPageEdge);
+        }
     }
 
     public static int getForegroundColor() {
@@ -506,7 +585,29 @@ public class MagicHelper {
         return allpixels;
     }
 
+    public static int getPageMarkColor() {
+        return AppState.get().isDayNotInvert ? AppState.get().colorDayText : AppState.get().colorNigthText;
+    }
+
+    /**
+     * Musician's mode: its buttons' rounds, the tap zones, the speed bar and the bookmarks, in
+     * the colour chosen for day or night - the book's text colour until one is.
+     */
+    public static int getMusicColor() {
+        final int color = AppState.get().isDayNotInvert ? AppState.get().musicColorDay : AppState.get().musicColorNight;
+        // Not chosen, it is the theme's colour, as the panels are
+        return color != 0 ? color : TintUtil.color;
+    }
+
+    public static int getPageMarkBgColor(int alpha) {
+        return ColorUtils.setAlphaComponent(AppState.get().isDayNotInvert ? AppState.get().colorDayBg : AppState.get().colorNigthBg, alpha);
+    }
+
     public static int getTextOrIconColor() {
+        // On Ink the reader's panels are white, and what is on them black
+        if (AppState.get().appTheme == AppState.THEME_INK) {
+            return Color.BLACK;
+        }
         int textColor = AppState.get().isUiTextColor ? AppState.get().uiTextColor : Color.WHITE;
 
         if (AppState.get().uiTextColor == AppState.get().tintThemeColor) {

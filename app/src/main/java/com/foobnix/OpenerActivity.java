@@ -7,6 +7,8 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.widget.Toast;
 
@@ -17,11 +19,13 @@ import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.dao2.FileMeta;
 import com.foobnix.mobi.parser.IOUtils;
 import com.foobnix.model.AppProfile;
-import com.foobnix.model.AppSP;
 import com.foobnix.model.AppState;
+import com.foobnix.pdf.info.TintUtil;
 import com.foobnix.pdf.info.Android6;
 import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.pdf.info.R;
+import com.foobnix.pdf.info.TempBook;
+import com.foobnix.pdf.info.view.MyProgressDialog;
 import com.foobnix.ui2.MyContextWrapper;
 
 import java.io.File;
@@ -67,6 +71,7 @@ public class OpenerActivity extends Activity {
         } else {
             setTheme(R.style.StyledIndicatorsBlack);
         }
+        TintUtil.applyInkTheme(this);
 
         super.onCreate(savedInstanceState);
 
@@ -106,8 +111,8 @@ public class OpenerActivity extends Activity {
         LOG.d(TAG, " Scheme", getIntent().getScheme());
         LOG.d(TAG, " Mime", getIntent().getType());
 
-        File downloadsDir = AppSP.get().getTempDownloadBooks(getApplicationContext());
-        downloadsDir.mkdirs();
+        // Read from a copy that goes when the book is closed, unless the reader saves it
+        File downloadsDir = TempBook.dir(getApplicationContext());
 
         File file = new File("");
 
@@ -123,7 +128,7 @@ public class OpenerActivity extends Activity {
 
         LOG.d(TAG, "id", id, "name", name, "size", size);
 
-        if (!file.isFile()) {
+        if (!readable(file)) {
             LOG.d(TAG, "Find file in getLastPathSegment");
             if (id != null) {
                 String utfID = Uri.decode(id).replace("file://", "");
@@ -134,12 +139,12 @@ public class OpenerActivity extends Activity {
         }
 
 
-        if (!file.isFile()) {
+        if (!readable(file)) {
             LOG.d(TAG, "Find file in getDataPath");
             file = new File(dataPath);
             LOG.d(TAG, "File:", file.getPath());
         }
-        if (!file.isFile()) {
+        if (!readable(file)) {
             LOG.d(TAG, "Find file in getDataPath /indexOf 1");
             int beginIndex = dataPath.indexOf("/", 1);
             if (beginIndex > 0) {
@@ -147,7 +152,7 @@ public class OpenerActivity extends Activity {
             }
             LOG.d(TAG, "File:", file.getPath());
         }
-        if (!file.isFile()) {
+        if (!readable(file)) {
             LOG.d(TAG, "Find file in getDataPath /indexOf 2");
             int beginIndex = dataPath.indexOf("/", 1);
             if (beginIndex > 0) {
@@ -156,7 +161,7 @@ public class OpenerActivity extends Activity {
             LOG.d(TAG, "File:", file.getPath());
         }
 
-        if (!file.isFile()) {
+        if (!readable(file)) {
             LOG.d(TAG, "Find file in Telegram");
             if (dataPath.startsWith("/media/Android/data/org.telegram.messenger/files/")) {
                 file = new File(AppProfile.DOWNLOADS_DIR, "Telegram/" + name);
@@ -164,7 +169,7 @@ public class OpenerActivity extends Activity {
             LOG.d(TAG, "File:", file.getPath());
         }
 
-        if (!file.isFile() && id != null) {
+        if (!readable(file) && id != null) {
             LOG.d(TAG, "Find file in all Downloads by name and id", name, id);
             String documentID = id.replaceAll("\\D", "");
             LOG.d(TAG, "documentID", documentID);
@@ -175,7 +180,7 @@ public class OpenerActivity extends Activity {
             }
             LOG.d(TAG, "File:", file.getPath());
         }
-//        if (!file.isFile()) {
+//        if (!readable(file)) {
 //            LOG.d(TAG, "Find file in [Downloads]");
 //            if (TxtUtils.isEmpty(ExtUtils.getFileExtension(name))) {
 //                String extByMimeType = ExtUtils.getExtByMimeType(getIntent().getType());
@@ -186,7 +191,7 @@ public class OpenerActivity extends Activity {
 //            file = new File(AppProfile.DOWNLOADS_DIR, name);
 //        }
 
-        if (!file.isFile()) {
+        if (!readable(file)) {
             LOG.d(TAG, "Find file in [Librera/Downloads]");
             downloadsDir.mkdirs();
             LOG.d(TAG, "Find file in [Downloads]");
@@ -198,8 +203,15 @@ public class OpenerActivity extends Activity {
             name = TxtUtils.fixFileName(name);
             file = new File(downloadsDir, name);
 
+            // Saved from here before: the book in the download folder is the one read
+            File savedBook = TempBook.findSaved(name, size);
+            if (savedBook != null) {
+                LOG.d(TAG, "Saved before", savedBook);
+                file = savedBook;
+            }
 
-            if (file.length() != MyMath.longValueOfNoException(size)) {
+
+            if (TempBook.is(file.getPath()) && file.length() != MyMath.longValueOfNoException(size)) {
                 file.delete();
                 LOG.d(TAG, "Delete old file");
             }
@@ -207,17 +219,63 @@ public class OpenerActivity extends Activity {
         }
 
         if (!file.isFile()) {
-            LOG.d(TAG, "Create file in [Librera/Downloads]");
+            copyAndOpen(uri, file);
+            return;
+        }
+        open(libraryBook(file));
+    }
+
+    /**
+     * Copies the book handed over by another app, then opens it. Off the main thread: the other
+     * app may be downloading it as it is read, and that froze this one (ANR, 10.2.51).
+     */
+    private void copyAndOpen(final Uri uri, final File file) {
+        LOG.d(TAG, "Create file in [Librera/Downloads]");
+        final Handler main = new Handler(Looper.getMainLooper());
+        final MyProgressDialog[] progress = new MyProgressDialog[1];
+        // Most books are here before anyone would have seen it
+        final Runnable showProgress = () -> {
+            if (!isFinishing() && !isDestroyed()) {
+                progress[0] = MyProgressDialog.show(this, getString(R.string.please_wait));
+            }
+        };
+        main.postDelayed(showProgress, 300);
+        new Thread(() -> {
+            File copied = file;
             try {
                 FileOutputStream out = new FileOutputStream(file);
                 InputStream inputStream = getContentResolver().openInputStream(uri);
                 IOUtils.copyClose(inputStream, out);
+                LOG.d(TAG, "File:", file.getPath());
+                copied = libraryBook(file);
             } catch (Exception e) {
                 LOG.e(e);
             }
-            LOG.d(TAG, "File:", file.getPath());
-        }
+            final File book = copied;
+            main.post(() -> {
+                main.removeCallbacks(showProgress);
+                if (progress[0] != null) {
+                    progress[0].dismiss();
+                }
+                // Left meanwhile, the activity is finished: nothing opens over what came after
+                if (!isFinishing() && !isDestroyed()) {
+                    open(book);
+                }
+            });
+        }, "@T OpenerCopy").start();
+    }
 
+    /** The copy of a book of the Library, though named otherwise: that book is read. */
+    private static File libraryBook(File file) {
+        File libraryBook = TempBook.findLibraryBook(file);
+        if (libraryBook != null) {
+            LOG.d(TAG, "In the Library", libraryBook);
+            return libraryBook;
+        }
+        return file;
+    }
+
+    private void open(File file) {
         if (file == null || !file.canRead() || !file.isFile()) {
             Toast.makeText(this, R.string.msg_unexpected_error, Toast.LENGTH_SHORT).show();
             finish();
@@ -225,6 +283,16 @@ public class OpenerActivity extends Activity {
         }
         LOG.d(TAG, "Open file", file);
         ExtUtils.openFile(this, new FileMeta(file.getPath()));
+    }
+
+    /**
+     * A path taken from the link counts only when the app can read it. Another Librera's provider
+     * puts the whole real path in the link (its roots share one name, so the root "/" wins), and
+     * without the storage permission the file is there but cannot be opened: the copy through
+     * the link, which the sending app granted, has to be made then.
+     */
+    private static boolean readable(File file) {
+        return file != null && file.isFile() && file.canRead();
     }
 
     public String getCursorValue(String id) {

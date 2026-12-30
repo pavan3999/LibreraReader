@@ -15,6 +15,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.LayoutInflater;
@@ -162,6 +163,8 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
         @Override public void onReceive(Context context, Intent intent) {
 
             if (BooksService.RESULT_SEARCH_FINISH.equals(intent.getStringExtra(Intent.EXTRA_TEXT))) {
+                scanHint = null;
+                scanListing = false;
                 searchAndOrderAsync();
                 setSearchHint(R.string.library);
                 isLibraryReady = true;
@@ -175,11 +178,22 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
                 if (count > 0) {
                     countBooks.setText("" + count);
                 }
-                setSearchHint(R.string.searching_please_wait_);
+                scanListing = true;
+                scanHint = getString(R.string.searching_please_wait_);
+                setSearchHint(scanHint);
                 isLibraryReady = false;
             } else if (BooksService.RESULT_BUILD_LIBRARY.equals(intent.getStringExtra(Intent.EXTRA_TEXT))) {
                 isLibraryReady = false;
-                setSearchHint(R.string.extracting_information_from_books);
+                scanListing = false;
+                final int percent = intent.getIntExtra(BooksService.EXTRA_PERCENT, -1);
+                if (percent >= 0 && getContext() != null) {
+                    scanHint = getString(R.string.processing_books_percent, percent);
+                } else {
+                    scanHint = getString(R.string.extracting_information_from_books);
+                }
+                setSearchHint(scanHint);
+            } else if (BooksService.RESULT_BOOKS_SAVED.equals(intent.getStringExtra(Intent.EXTRA_TEXT))) {
+                scheduleScanRefresh();
             } else if (BooksService.RESULT_SEARCH_MESSAGE_TXT.equals(intent.getStringExtra(Intent.EXTRA_TEXT))) {
                 setSearchHint(intent.getStringExtra("TEXT"));
             } else if (BooksService.RESULT_NOTIFY_ALL.equals(intent.getStringExtra(Intent.EXTRA_TEXT))) {
@@ -190,6 +204,42 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
         }
 
     };
+    /** What the field says while a scan goes on: kept when the list is refreshed under it */
+    private String scanHint;
+    /** The scan is still walking the folders: the count shown is of the books found, not listed */
+    private boolean scanListing;
+    /** Between two refreshes while a scan goes on, at least */
+    private static final long SCAN_REFRESH_MS = 2500;
+    private boolean scanRefreshPending;
+    private long scanRefreshedAt;
+    private volatile long lastQueryMs;
+    private final Runnable scanRefresh = new Runnable() {
+        @Override public void run() {
+            scanRefreshPending = false;
+            if (!isAdded() || searchEditText == null || Apps.isDestroyedActivity(getActivity())) {
+                return;
+            }
+            scanRefreshedAt = SystemClock.uptimeMillis();
+            populateQuietly();
+        }
+    };
+
+    /**
+     * Shows the books a scan going on has saved so far. Not on every batch: the list is read
+     * again whole, and on a big library that takes a while, so the refreshes are spaced by
+     * several times what the last one took. The first books of an empty list are shown at once.
+     */
+    private void scheduleScanRefresh() {
+        if (handler == null || scanRefreshPending) {
+            return;
+        }
+        scanRefreshPending = true;
+        final long gap = Math.max(SCAN_REFRESH_MS, lastQueryMs * 4);
+        final boolean empty = searchAdapter == null || searchAdapter.getItemsList().isEmpty();
+        final long delay = empty ? 0 : Math.max(0, scanRefreshedAt + gap - SystemClock.uptimeMillis());
+        handler.postDelayed(scanRefresh, delay);
+    }
+
     Runnable sortAndSeach = new Runnable() {
 
         @Override public void run() {
@@ -352,6 +402,18 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
         countBooks.setTextColor(Color.WHITE);
         TintUtil.setTintImageNoAlpha(cleanFilter, Color.WHITE);
         TintUtil.setTintImageNoAlpha(myAutoCompleteImage, Color.WHITE);
+
+        // On Ink the header is paper white (see UIFragment), and a well a shade lighter than
+        // the band would not show on it: the field is a black ring instead. The words and
+        // marks on the header are drawn black there too.
+        if (AppState.get().appTheme == AppState.THEME_INK) {
+            searchEditText.setBackgroundResource(R.drawable.bg_search_edit);
+            TintUtil.setStrokeColor(searchEditText, Color.BLACK);
+            searchEditText.setPadding(Dips.DP_15,
+                                      searchEditText.getPaddingTop(),
+                                      searchEditText.getPaddingRight(),
+                                      searchEditText.getPaddingBottom());
+        }
     }
 
     public void onGridList() {
@@ -474,6 +536,15 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
                 ((MainTabs2) getActivity()).showLibraryFolders();
             }
         });
+        // With "Testing books" on, a long press opens the self test: what to test, then every
+        // book of the library opened in turn, the result logged to the test folder
+        view.findViewById(R.id.onUpdateLibrary).setOnLongClickListener(v -> {
+            if (!AppState.get().isShowTestBooks) {
+                return false;
+            }
+            com.foobnix.work.SelfTestWorker.showDialog(getActivity());
+            return true;
+        });
 
         sortBy.setOnClickListener(new OnClickListener() {
 
@@ -515,7 +586,16 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
             layoutError.setVisibility(View.GONE);
         }
 
-        if (errorExist) {
+        // Not "unless a scan is running": the scan WorkManager starts again in a new process is
+        // cancelled by the app a moment later, and was taken for one going on. canResume() is
+        // false for a scan started in this process.
+        if (SearchAllBooksWorker.canResume(getActivity())) {
+            // The app was killed while the library was being built: carry on from where it stopped
+            LOG.d("worker-starts", "resume");
+            layoutError.setVisibility(View.GONE);
+            SearchAllBooksWorker.resume(getActivity());
+            searchAndOrderAsync();
+        } else if (errorExist) {
             searchAndOrderAsync();
         } else {
             long count = AppProfile.bookCount;
@@ -563,8 +643,11 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
     }
 
     @Subscribe(threadMode = ThreadMode.MAIN) public void showResult(MessageSyncFinish event) {
-        layoutError.setVisibility(AppDB.get()
-                                       .getCount() == 0 ? View.VISIBLE : View.GONE);
+        // Counted off the main thread: as a sync ends the database is busy (ANR, 10.2.51)
+        AppsConfig.executorService.execute(() -> {
+            final boolean empty = AppDB.get().getCount() == 0;
+            handler.post(() -> layoutError.setVisibility(empty ? View.VISIBLE : View.GONE));
+        });
 
     }
 
@@ -666,8 +749,7 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
     private void seachAll() {
         try {
             LOG.d("SeachFragment2", "seachAll");
-            searchAdapter.clearItems();
-            searchAdapter.notifyDataSetChanged();
+            // The books shown stay until the scan has its own to show: it saves them as it finds them
             IMG.clearMemoryCache();
             IMG.clearDiscCache();
             //BooksService.startForeground(getActivity(), BooksService.ACTION_SEARCH_ALL);
@@ -715,8 +797,7 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
             return;
         }
         setSearchHint(R.string.msg_loading);
-        sortBy.setImageResource(AppState.get().isSortAsc ? R.drawable.glyphicons_476_sort_attributes :
-                R.drawable.glyphicons_477_sort_attributes_alt);
+        sortBy.setImageResource(PopupHelper.sortIcon(AppState.get().isSortAsc));
 
         String order = getString(AppState.get().isSortAsc ? R.string.ascending : R.string.descending);
         // The mark alone says what it opens, so the field being sorted on is left to it.
@@ -737,6 +818,16 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
 
     @Override public List<FileMeta> prepareDataInBackground() {
         LOG.d("SeachFragment2", "prepareDataInBackground");
+        final long started = SystemClock.uptimeMillis();
+        try {
+            return prepareLibrary();
+        } finally {
+            lastQueryMs = SystemClock.uptimeMillis() - started;
+            LOG.d("SeachFragment2", "prepareDataInBackground took", lastQueryMs);
+        }
+    }
+
+    private List<FileMeta> prepareLibrary() {
         String txt = searchEditText.getText()
                                    .toString()
                                    .trim();
@@ -760,8 +851,15 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
                                            .searchBy(txt, SORT_BY.getByID(AppState.get().sortBy),
                                                    AppState.get().isSortAsc);
 
+            final long queried = SystemClock.uptimeMillis();
             ExtUtils.removeReadBooks(searchBy);
             ExtUtils.removeNotFound(searchBy);
+            LOG.d("SeachFragment2", "books", searchBy.size(), "found on storage in",
+                  SystemClock.uptimeMillis() - queried, "ms");
+            if (!Android6.canWrite(LibreraApp.context)) {
+                // Not allowed to read storage yet: what the library knows of it cannot be opened
+                ExtUtils.removeUnreadable(searchBy);
+            }
 
             List<String> result = new ArrayList<String>();
             boolean byGenre = txt.startsWith(SEARCH_IN.GENRE.getDotPrefix());
@@ -885,7 +983,12 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
         String txt = searchEditText.getText()
                                    .toString()
                                    .trim();
-        setSearchHint(R.string.library);
+        if (scanHint != null && BooksService.isRunning) {
+            // Refreshed while the scan goes on: the field keeps saying how far it is
+            setSearchHint(scanHint);
+        } else {
+            setSearchHint(R.string.library);
+        }
 
         //if(AppsConfig.IS_LOG){
         //setSearchHint(Apps.getApplicationName(getContext()));
@@ -1005,13 +1108,21 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
 
         }
 
-        showBookCount();
+        if (!(scanListing && BooksService.isRunning)) {
+            showBookCount();
+        }
 
     }
 
     private void sortByPopup(final View view) {
 
         MyPopupMenu popup = new MyPopupMenu(getActivity(), view);
+        PopupHelper.addSortOrder(popup, AppState.get().isSortAsc,
+                getString(SORT_BY.getByID(AppState.get().sortBy).getResName()), () -> {
+            AppState.get().isSortAsc = !AppState.get().isSortAsc;
+            recyclerView.scrollToPosition(0);
+            searchAndOrderAsync();
+        });
         for (final SORT_BY sortBy : SORT_BY.values()) {
             popup.getMenu()
                  .add(sortBy.getResName())
@@ -1214,6 +1325,9 @@ public class SearchFragment2 extends UIFragment<FileMeta> {
         LOG.d("SearchFragment2 onDestroy");
         LocalBroadcastManager.getInstance(getActivity())
                              .unregisterReceiver(broadcastReceiver);
+        if (handler != null) {
+            handler.removeCallbacks(scanRefresh);
+        }
         cacheItems = null;
 
     }

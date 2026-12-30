@@ -6,12 +6,13 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Matrix;
 import android.graphics.PointF;
+import android.util.Pair;
 
 import com.foobnix.android.utils.Apps;
 import com.foobnix.android.utils.Dips;
 import com.foobnix.android.utils.Intents;
 import com.foobnix.android.utils.LOG;
-import com.foobnix.android.utils.Safe;
+import com.foobnix.android.utils.Views;
 import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.dao2.FileMeta;
 import com.foobnix.ext.CacheZipUtils;
@@ -29,12 +30,16 @@ import com.foobnix.pdf.info.PageUrl;
 import com.foobnix.pdf.info.model.AnnotationType;
 import com.foobnix.pdf.info.model.BookCSS;
 import com.foobnix.pdf.info.model.OutlineLinkWrapper;
+import com.foobnix.pdf.info.view.DrawView;
+import com.foobnix.pdf.info.view.StrokeClip;
+import com.foobnix.pdf.info.view.StrokeDash;
 import com.foobnix.pdf.info.wrapper.DocumentController;
 import com.foobnix.pdf.search.activity.msg.InvalidateMessage;
 import com.foobnix.pdf.search.activity.msg.MessageAutoFit;
 import com.foobnix.pdf.search.activity.msg.MessageCenterHorizontally;
 import com.foobnix.pdf.search.activity.msg.MessagePageXY;
 import com.foobnix.pdf.search.activity.msg.MovePageAction;
+import com.foobnix.sys.Colors;
 import com.foobnix.sys.ImageExtractor;
 import com.foobnix.sys.TempHolder;
 import com.foobnix.tts.TTSEngine;
@@ -44,8 +49,10 @@ import com.foobnix.ui2.FileMetaCore;
 
 import org.ebookdroid.common.settings.SettingsManager;
 import org.ebookdroid.core.PageSearcher;
+import org.ebookdroid.core.codec.Annotation;
 import org.ebookdroid.core.codec.CodecDocument;
 import org.ebookdroid.core.codec.CodecPage;
+import org.ebookdroid.core.codec.CodecPageInfo;
 import org.ebookdroid.core.codec.OutlineLink;
 import org.ebookdroid.core.codec.PageLink;
 import org.ebookdroid.droids.mupdf.codec.MuPdfLinks;
@@ -76,8 +83,27 @@ public abstract class HorizontalModeController extends DocumentController {
         return codeDocument;
     }
 
+    /** Whether pen strokes or erasing have changed the PDF since it was opened or saved. */
     @Override public boolean hasPDFAnnotations() {
-        return false;
+        final CodecDocument doc = codeDocument;
+        return doc != null && !doc.isRecycled() && isAnnotationsInsideDocument() && doc.hasChanges();
+    }
+
+    /** Writes the PDF's changed annotations into the file at a path, off the main thread. */
+    @Override public void saveAnnotations(final String path, final Runnable done) {
+        new Thread("@T saveAnnotations") {
+            @Override public void run() {
+                try {
+                    final CodecDocument doc = codeDocument;
+                    if (doc != null && !doc.isRecycled() && doc.hasChanges()) {
+                        doc.saveAnnotations(path);
+                    }
+                } catch (Exception e) {
+                    LOG.e(e);
+                }
+                handler.post(done);
+            }
+        }.start();
     }
 
     public HorizontalModeController(Activity activity, int w, int h) {
@@ -90,11 +116,10 @@ public abstract class HorizontalModeController extends DocumentController {
 
         PageImageState.get()
                       .cleanSelectedWords();
-        PageImageState.get().pagesText.clear();
-        // Keep crop rectangles in lockstep with the text they are used to map.
-        PageImageState.get().clearPagesCrop();
-
-        AppSP.get().isSmartReflow = false;
+        // Text, links and crop rectangles are read only while a page is drawn: thrown away, the
+        // pages Glide still holds must be drawn again (a new generation), or they come back
+        // with no links to tap and, cropped, none of their text mapped
+        PageImageState.get().clearResouces();
 
         if (isTextFormat) {
             AppSP.get().isCrop = false;
@@ -126,7 +151,6 @@ public abstract class HorizontalModeController extends DocumentController {
             AppSP.get().isDouble = true;
             AppSP.get().isCut = false;
             AppSP.get().isDoubleCoverAlone = false;
-            AppSP.get().isSmartReflow = false;
         }
 
         FileMetaCore.checkOrCreateMetaInfo(activity);
@@ -156,6 +180,8 @@ public abstract class HorizontalModeController extends DocumentController {
         try {
             FileMeta meta = AppDB.get()
                                  .load(bookPath);
+            // A reflowable book's estimated pages give way to the pages it is read in, which its
+            // card shows and the library sorts by
             if (meta != null) {
                 meta.setPages(pagesCount);
                 AppDB.get()
@@ -176,9 +202,9 @@ public abstract class HorizontalModeController extends DocumentController {
             currentPage = getBookmarkPage(percent, activity.getIntent().getStringExtra(EXTRA_BOOKMARK_TEXT),
                                           activity.getIntent().getStringExtra(EXTRA_BOOKMARK_PAGE_TEXT)) - 1;
         } else if (pagesCount > 0) {
-            currentPage = findBookmarkPage(bs.getCurrentPage(getPageCount()).viewIndex + 1, null, bs.pt, bs.cfi) - 1;
+            currentPage = getSavedPage(bs) - 1;
         }
-        if (AppState.get().isAlwaysOpenOnPage1) {
+        if (openOnPage1(activity)) {
             currentPage = 0;
         }
 
@@ -194,6 +220,13 @@ public abstract class HorizontalModeController extends DocumentController {
                     PageImageState.get().needAutoFit = false;
                 }
                 Matrix matrix = PageImageState.fromString(string);
+                // The zoom is kept in the pixels of the page made for it: a page made at another
+                // size - a zoom kept before pages were made at the screen's size - takes it scaled
+                final float madeWidth = matrixPageWidth(string);
+                if (madeWidth > 0 && imageWidth > 0 && Math.abs(madeWidth - imageWidth) > 1) {
+                    final float k = madeWidth / imageWidth;
+                    matrix.preScale(k, k);
+                }
                 PageImageState.get()
                               .getMatrix()
                               .set(matrix);
@@ -233,12 +266,37 @@ public abstract class HorizontalModeController extends DocumentController {
         onGoToPage(page2);
     }
 
+    /**
+     * The width of the page a kept zoom was made for: written after the zoom since pages are
+     * made at the screen's size; for one kept before, the width pages were made at then.
+     */
+    private static float matrixPageWidth(String saved) {
+        try {
+            final String[] values = saved.split(",");
+            if (values.length >= 10) {
+                return Float.parseFloat(values[9]);
+            }
+            if (AppState.get().pageQualityBefore > 0) {
+                return Math.min(Dips.screenWidth(), Dips.screenHeight()) * AppState.get().pageQualityBefore;
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return 0;
+    }
+
     public void udpateImageSize(boolean isTextFormat, int w, int h) {
         LOG.d("udpateImageSize", w, h, isTextFormat);
-        imageWidth = isTextFormat ? w :
-                (int) (Math.min(Dips.screenWidth(), Dips.screenHeight()) * AppState.get().pageQuality);
-        imageHeight = isTextFormat ? h :
-                (int) (Math.max(Dips.screenWidth(), Dips.screenHeight()) * AppState.get().pageQuality);
+        // Pages made larger than the screen, as they were before a zoom drew its part sharp; the
+        // size they had is kept, for the zooms kept for them
+        if (!AppState.get().isPageQualityScreen) {
+            AppState.get().isPageQualityScreen = true;
+            AppState.get().pageQualityBefore = AppState.get().pageQuality;
+            AppState.get().pageQuality = 1.0f;
+        }
+        // As large as the screen: a zoom draws the part on screen again at its sharpness
+        imageWidth = isTextFormat ? w : Math.min(Dips.screenWidth(), Dips.screenHeight());
+        imageHeight = isTextFormat ? h : Math.max(Dips.screenWidth(), Dips.screenHeight());
     }
 
     @Override public int getBookHeight() {
@@ -267,7 +325,7 @@ public abstract class HorizontalModeController extends DocumentController {
                           .reset();
             matrixSP.edit()
                     .remove("" + bookPath.hashCode())
-                    .commit();
+                    .apply();
         } catch (Exception e) {
             LOG.e(e);
         }
@@ -282,6 +340,7 @@ public abstract class HorizontalModeController extends DocumentController {
 
     public void setCurrentPage(int page) {
         currentPage = page;
+        syncTtsPlace();
     }
 
     @Override public int getCurentPageFirst1() {
@@ -303,6 +362,12 @@ public abstract class HorizontalModeController extends DocumentController {
     public abstract void notifyAdapterDataChanged();
 
     public abstract void showInterstialAndClose();
+
+    /** The page on screen, to map a pen stroke drawn over it onto the book. */
+    public abstract PageImaveView getPageView();
+
+    /** Renders the page on screen again, after an annotation was drawn on it or erased. */
+    public abstract void reloadPage();
 
     @Override public void onGoToPage(int page) {
         if (page <= getPageCount()) {
@@ -365,8 +430,9 @@ public abstract class HorizontalModeController extends DocumentController {
 
     @Override public List<PageLink> getLinksForPage(int page) {
         try {
-            return codeDocument.getPage(page)
-                               .getPageLinks();
+            final List<PageLink> links = codeDocument.getPage(page)
+                                                     .getPageLinks();
+            return links != null ? links : Collections.emptyList();
         } catch (Exception e) {
             LOG.e(e);
             return Collections.emptyList();
@@ -445,20 +511,22 @@ public abstract class HorizontalModeController extends DocumentController {
                  .stop();
         TTSNotification.hideNotification();
 
-        Safe.run(new Runnable() {
+        Views.handler.post(new Runnable() {
 
             @Override public void run() {
                 isClosed = true;
-                if (codeDocument != null) {
-                    codeDocument.recycle();
-                    codeDocument = null;
+                final CodecDocument closed = codeDocument;
+                codeDocument = null;
+                if (closed != null) {
+                    ImageExtractor.closeInBackground(closed::recycle);
                 }
                 try {
                     if (!ExtUtils.isTextFomat(bookPath)) {
+                        // With the width of the page it was made for, to be scaled for another
                         matrixSP.edit()
                                 .putString(bookPath.hashCode() + "", PageImageState.get()
-                                                                                   .getMatrixAsString())
-                                .commit();
+                                                                                   .getMatrixAsString() + "," + imageWidth)
+                                .apply();
                         LOG.d("MATRIX", "SAVE", bookPath.hashCode() + "", PageImageState.get()
                                                                                         .getMatrixAsString());
                     }
@@ -473,7 +541,7 @@ public abstract class HorizontalModeController extends DocumentController {
                 activity.setResult(Activity.RESULT_OK, i);
                 activity.finish();
 
-                ImageExtractor.clearCodeDocument();
+                ImageExtractor.closeInBackground(ImageExtractor::clearCodeDocument);
                 if (run != null) {
                     run.run();
                 }
@@ -518,6 +586,15 @@ public abstract class HorizontalModeController extends DocumentController {
 
     }
 
+    @Override protected void updateShownMark(final AppAnnotation annotation, final AppAnnotation replacement) {
+        final android.util.SparseArray<List<AnnotationsFinder.Drawn>> shown = PageImageState.get().pagesMarks;
+        for (int i = 0; i < shown.size(); i++) {
+            shown.setValueAt(i, replaced(shown.valueAt(i), annotation, replacement));
+        }
+        EventBus.getDefault()
+                .post(new InvalidateMessage());
+    }
+
     @Override public void clearSelectedText() {
         EventBus.getDefault()
                 .post(new MessagePageXY(MessagePageXY.TYPE_HIDE));
@@ -528,14 +605,297 @@ public abstract class HorizontalModeController extends DocumentController {
                 .post(new InvalidateMessage());
     }
 
-    @Override public void saveChanges(List<PointF> points, int color) {
-        throw new RuntimeException("Not Implemented");
+    /**
+     * A pen stroke drawn over the page, written into the PDF as an ink annotation the way scroll
+     * mode writes one. Paged mode has no decode service, so the stroke goes straight into the
+     * document the pages are rendered from, and the page is rendered again to show it.
+     */
+    // Page sizes read for the pen, by document page: read under the document's lock, which the
+    // main thread does not wait for while a page is being drawn
+    private final Map<Integer, CodecPageInfo> penPageInfo = new java.util.HashMap<Integer, CodecPageInfo>();
 
+    @Override public float pageUnitOnScreen(float x, float y) {
+        final PageImaveView view = getPageView();
+        final CodecDocument doc = codeDocument;
+        if (view == null || doc == null) {
+            return 0;
+        }
+        float scale = 0;
+        for (int number : view.pagesOnScreen()) {
+            final RectF onScreen = view.pageOnScreen(number);
+            if (onScreen == null || onScreen.width() <= 0) {
+                continue;
+            }
+            // Both edges of the page, as parts of the page: what cropping leaves shown
+            final Pair<Integer, PointF> left = view.toPage(number, onScreen.left, onScreen.centerY());
+            final Pair<Integer, PointF> right = view.toPage(number, onScreen.right, onScreen.centerY());
+            if (left == null || right == null || right.second.x <= left.second.x) {
+                continue;
+            }
+            CodecPageInfo info = penPageInfo.get(left.first);
+            if (info == null && TempHolder.lock.tryLock()) {
+                try {
+                    if (!doc.isRecycled()) {
+                        info = doc.getPageInfo(left.first);
+                    }
+                } finally {
+                    TempHolder.lock.unlock();
+                }
+                if (info != null) {
+                    penPageInfo.put(left.first, info);
+                }
+            }
+            if (info == null || info.width <= 0) {
+                continue;
+            }
+            // The page under the finger, else the first one on screen
+            if (scale == 0 || onScreen.contains(x, y)) {
+                scale = onScreen.width() / ((right.second.x - left.second.x) * info.width);
+            }
+            if (onScreen.contains(x, y)) {
+                break;
+            }
+        }
+        return scale;
     }
 
-    @Override public void deleteAnnotation(long pageHander, int page, int index) {
-        throw new RuntimeException("Not Implemented");
+    @Override public void saveChanges(final List<PointF> points, final int color) {
+        final PageImaveView view = getPageView();
+        final CodecDocument doc = codeDocument;
+        if (view == null || doc == null || points.isEmpty() || !isAnnotationsInsideDocument()) {
+            return;
+        }
+        // The stroke cut to each page of a spread, as points 0..1 of the page: a figure over
+        // both pages is the part of it on each, and what goes past the page edge is left off
+        final Map<Integer, List<List<PointF>>> byPage = new LinkedHashMap<Integer, List<List<PointF>>>();
+        for (int number : view.pagesOnScreen()) {
+            final RectF onScreen = view.pageOnScreen(number);
+            if (onScreen == null) {
+                continue;
+            }
+            final List<List<PointF>> pieces = new ArrayList<List<PointF>>();
+            Integer docPage = null;
+            for (List<PointF> piece : StrokeClip.clip(points, onScreen)) {
+                final List<PointF> list = new ArrayList<PointF>();
+                for (PointF p : piece) {
+                    final Pair<Integer, PointF> onPage = view.toPage(number, p.x, p.y);
+                    if (onPage != null) {
+                        docPage = onPage.first;
+                        list.add(onPage.second);
+                    }
+                }
+                if (!list.isEmpty()) {
+                    pieces.add(list);
+                }
+            }
+            if (docPage != null && !pieces.isEmpty()) {
+                byPage.put(docPage, pieces);
+            }
+        }
+        if (byPage.isEmpty()) {
+            return;
+        }
+        final float width = AppState.get().editLineWidth * 3;
+        final float alpha = AppState.get().editAlphaColor;
+        final float[] mupdfColor = Colors.toMupdfColor(color);
+        // Dotted: the dashes as lines of their own, in page units, as wide as the line is kept;
+        // a figure fitted to its sides. Read now: the tool is put down once the stroke is saved.
+        final boolean dashed = AppState.get().editLineDashed;
+        final boolean corners = AppState.get().editShape != DrawView.SHAPE_FREE;
 
+        new Thread("@T saveChanges") {
+            @Override public void run() {
+                try {
+                    for (Map.Entry<Integer, List<List<PointF>>> entry : byPage.entrySet()) {
+                        final CodecPageInfo info = doc.getPageInfo(entry.getKey());
+                        if (info == null || doc.isRecycled()) {
+                            continue;
+                        }
+                        List<List<PointF>> pieces = new ArrayList<List<PointF>>();
+                        for (List<PointF> list : entry.getValue()) {
+                            final List<PointF> onPage = new ArrayList<PointF>();
+                            for (PointF p : list) {
+                                onPage.add(new PointF(p.x * info.width, p.y * info.height));
+                            }
+                            pieces.add(onPage);
+                        }
+                        if (dashed) {
+                            pieces = StrokeDash.dashAll(pieces, width, corners);
+                        }
+                        final PointF[][] path = new PointF[pieces.size()][];
+                        for (int s = 0; s < pieces.size(); s++) {
+                            path[s] = pieces.get(s).toArray(new PointF[0]);
+                        }
+                        final CodecPage page = doc.getPage(entry.getKey());
+                        try {
+                            page.addAnnotation(mupdfColor, path, width, alpha);
+                        } finally {
+                            page.recycle();
+                        }
+                    }
+                } catch (Exception e) {
+                    LOG.e(e);
+                }
+                handler.post(HorizontalModeController.this::reloadPage);
+            }
+        }.start();
+    }
+
+    @Override public Annotation selectAnnotationAt(float x, float y) {
+        final PageImaveView view = getPageView();
+        selectedAnnotation = view == null ? null : view.selectAnnotationAt(x, y);
+        return selectedAnnotation;
+    }
+
+    @Override public List<Pair<Annotation, RectF>> annotationsIn(RectF screen) {
+        final PageImaveView view = getPageView();
+        return view == null ? new ArrayList<>() : view.annotationsIn(screen);
+    }
+
+    /** Erases several annotations, page by page, each page opened again once for all of its own. */
+    @Override public void deleteAnnotations(List<Annotation> annotations) {
+        final CodecDocument doc = codeDocument;
+        if (doc == null || annotations.isEmpty()) {
+            return;
+        }
+        final Map<Integer, List<Integer>> byPage = indexesByPage(annotations);
+        new Thread("@T deleteAnnotations") {
+            @Override public void run() {
+                try {
+                    for (Map.Entry<Integer, List<Integer>> entry : byPage.entrySet()) {
+                        if (doc.isRecycled()) {
+                            return;
+                        }
+                        final CodecPage codecPage = doc.getPage(entry.getKey() - 1);
+                        try {
+                            for (final int index : entry.getValue()) {
+                                doc.deleteAnnotation(codecPage.getPageHandle(), index);
+                            }
+                        } finally {
+                            codecPage.recycle();
+                        }
+                    }
+                } catch (Exception e) {
+                    LOG.e(e);
+                }
+                handler.post(HorizontalModeController.this::reloadPage);
+            }
+        }.start();
+    }
+
+    @Override public RectF selectedAnnotationOnScreen() {
+        final PageImaveView view = getPageView();
+        return view == null || selectedAnnotation == null ? null : view.selectedAnnotationOnScreen();
+    }
+
+    /**
+     * Moves the drawing picked out. The page is opened again to write it, as for an erase: the
+     * page the annotation came with was recycled once it was drawn.
+     */
+    @Override public void moveSelectedAnnotation(float dx, float dy) {
+        final Annotation annotation = selectedAnnotation;
+        final PageImaveView view = getPageView();
+        final RectF onScreen = selectedAnnotationOnScreen();
+        clearAnnotationSelection();
+        final CodecDocument doc = codeDocument;
+        if (annotation == null || view == null || onScreen == null || doc == null) {
+            return;
+        }
+        // The drag as part of the page, measured from the drawing's middle so both ends are on it
+        final Pair<Integer, PointF> from = view.toPage(onScreen.centerX(), onScreen.centerY());
+        final Pair<Integer, PointF> to = view.toPage(onScreen.centerX() + dx, onScreen.centerY() + dy);
+        if (from == null || to == null || !from.first.equals(to.first)) {
+            return;
+        }
+        final float nx = to.second.x - from.second.x;
+        final float ny = to.second.y - from.second.y;
+        new Thread("@T moveAnnotation") {
+            @Override public void run() {
+                try {
+                    if (doc.isRecycled()) {
+                        return;
+                    }
+                    final CodecPageInfo info = doc.getPageInfo(annotation.getPage() - 1);
+                    final CodecPage codecPage = doc.getPage(annotation.getPage() - 1);
+                    try {
+                        if (info != null) {
+                            doc.moveAnnotation(codecPage.getPageHandle(), annotation.getIndex(), nx * info.width, ny * info.height);
+                        }
+                    } finally {
+                        codecPage.recycle();
+                    }
+                } catch (Exception e) {
+                    LOG.e(e);
+                }
+                handler.post(HorizontalModeController.this::reloadPage);
+            }
+        }.start();
+    }
+
+    @Override public void styleSelectedAnnotation(Integer color, float width) {
+        final Annotation annotation = selectedAnnotation;
+        final CodecDocument doc = codeDocument;
+        if (annotation == null || doc == null) {
+            return;
+        }
+        final float[] mupdfColor = color == null ? null : Colors.toMupdfColor(color);
+        new Thread("@T styleAnnotation") {
+            @Override public void run() {
+                try {
+                    if (doc.isRecycled()) {
+                        return;
+                    }
+                    final CodecPage codecPage = doc.getPage(annotation.getPage() - 1);
+                    try {
+                        doc.styleAnnotation(codecPage.getPageHandle(), annotation.getIndex(), mupdfColor, width);
+                    } finally {
+                        codecPage.recycle();
+                    }
+                } catch (Exception e) {
+                    LOG.e(e);
+                }
+                handler.post(HorizontalModeController.this::reloadPage);
+            }
+        }.start();
+    }
+
+    @Override public void clearAnnotationSelection() {
+        super.clearAnnotationSelection();
+        final PageImaveView view = getPageView();
+        if (view != null) {
+            view.clearAnnotationSelection();
+        }
+    }
+
+    /**
+     * Erases an annotation of the PDF. The handle the annotation came with belongs to a page
+     * long since recycled - pages are opened only to be rendered - so the page is opened again.
+     *
+     * @param page the page as the annotation counts it, from 1
+     */
+    @Override public void deleteAnnotation(long pageHander, final int page, final int index) {
+        final CodecDocument doc = codeDocument;
+        if (doc == null) {
+            return;
+        }
+        new Thread("@T deleteAnnotation") {
+            @Override public void run() {
+                try {
+                    if (doc.isRecycled()) {
+                        return;
+                    }
+                    final CodecPage codecPage = doc.getPage(page - 1);
+                    try {
+                        doc.deleteAnnotation(codecPage.getPageHandle(), index);
+                    } finally {
+                        codecPage.recycle();
+                    }
+                } catch (Exception e) {
+                    LOG.e(e);
+                }
+                handler.post(HorizontalModeController.this::reloadPage);
+            }
+        }.start();
     }
 
     /**
@@ -596,6 +956,17 @@ public abstract class HorizontalModeController extends DocumentController {
         }.start();
     }
 
+    @Override
+    public int[] getSelectionPlace(final String text) {
+        final List<TextWord> words = PageImageState.get().getSelectedWords(currentPage);
+        if (words == null || words.isEmpty()) {
+            return null;
+        }
+        final TextWord first = words.get(0);
+        final int page = docPageOf(currentPage, first.number);
+        return new int[]{page, AnnotationsFinder.occurrenceOf(PageImageState.get().pagesText.get(page), first, text)};
+    }
+
     /**
      * Which page of the book one of the pages on screen is, keyed as the links and the text are.
      *
@@ -643,16 +1014,21 @@ public abstract class HorizontalModeController extends DocumentController {
             }
         }
 
-        final ArrayList<OutlineLinkWrapper> cached =
-                (ArrayList<OutlineLinkWrapper>) CacheZipUtils.loadJavaCache(getCurrentBook());
-        // An empty list is what a read that failed or timed out left behind, not the book's
-        // contents, so it is read again rather than kept
-        if (cached != null && !cached.isEmpty()) {
-            publishOutline(cached);
-            return;
-        }
-
         AppsConfig.executorServiceSingle.execute(() -> {
+            // The saved contents are read here too, not on the main thread: their key is made from
+            // the whole stylesheet, which checks files, and the read froze the book's opening (ANR)
+            try {
+                final ArrayList<OutlineLinkWrapper> cached =
+                        (ArrayList<OutlineLinkWrapper>) CacheZipUtils.loadJavaCache(getCurrentBook(), getPageCount());
+                // An empty list is what a read that failed or timed out left behind, not the book's
+                // contents, so it is read again rather than kept
+                if (cached != null && !cached.isEmpty()) {
+                    getActivity().runOnUiThread(() -> publishOutline(cached));
+                    return;
+                }
+            } catch (Exception e) {
+                LOG.e(e);
+            }
             final ArrayList<OutlineLinkWrapper> result = new ArrayList<>();
             try {
                 for (OutlineLink ol : codeDocument.getOutline()) {
@@ -681,8 +1057,9 @@ public abstract class HorizontalModeController extends DocumentController {
                     }
                 }
 
+                com.foobnix.pdf.info.OutlineHelper.placeSectionsInFile(codeDocument, result);
                 if (!result.isEmpty()) {
-                    CacheZipUtils.savaJavaCache(result, getCurrentBook());
+                    CacheZipUtils.savaJavaCache(result, getCurrentBook(), getPageCount());
                 }
             } catch (Exception e) {
                 LOG.e(e);

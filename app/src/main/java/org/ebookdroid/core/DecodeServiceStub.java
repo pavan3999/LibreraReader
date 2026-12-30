@@ -23,6 +23,10 @@ import java.util.Map;
 public class DecodeServiceStub implements DecodeService {
 
 	@Override
+	public void releasePages() {
+	}
+
+	@Override
 	public void shutdown() {
 	}
 
@@ -79,6 +83,18 @@ public class DecodeServiceStub implements DecodeService {
 	@Override
 	public void deleteAnnotation(long pageHandle, int page, int index, ResultResponse<List<Annotation>> resultResponse) {
 		// TODO Auto-generated method stub
+	}
+
+	@Override
+	public void deleteAnnotations(int page, List<Integer> indexes, ResultResponse<List<Annotation>> resultResponse) {
+	}
+
+	@Override
+	public void moveAnnotation(long pageHandle, int page, int index, float dx, float dy, ResultResponse<List<Annotation>> resultResponse) {
+	}
+
+	@Override
+	public void styleAnnotation(long pageHandle, int page, int index, float[] color, float width, ResultResponse<List<Annotation>> resultResponse) {
 	}
 
     @Override
@@ -216,7 +232,7 @@ public class DecodeServiceStub implements DecodeService {
 	}
 
 	@Override
-    public void addAnnotation(Map<Integer, List<PointF>> points, int color, float width, float alpha, ResultResponse<Pair<Integer, List<Annotation>>> resultResponse) {
+    public void addAnnotation(Map<Integer, List<List<PointF>>> points, int color, float width, float alpha, ResultResponse<Pair<Integer, List<Annotation>>> resultResponse) {
 		// TODO Auto-generated method stub
 
 	}

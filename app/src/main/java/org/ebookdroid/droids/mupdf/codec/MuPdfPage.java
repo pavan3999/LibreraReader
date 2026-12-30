@@ -29,9 +29,11 @@ import org.emdev.utils.LengthUtils;
 import org.emdev.utils.MatrixUtils;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class MuPdfPage extends AbstractCodecPage {
@@ -316,9 +318,14 @@ public class MuPdfPage extends AbstractCodecPage {
         TempHolder.lock.lock();
         try {
             if (isRecycled()) {
-                return new ArrayList<PageLink>();
+                // Not "no links": the page was closed, by another thread handed the same page
+                // object, before they were read. The caller reads them again from a page opened
+                // anew - an empty list would be kept, and the page would never have links.
+                return null;
             }
-            return MuPdfLinks.getPageLinks(docHandle, pageHandle, pageBounds);
+            final List<PageLink> links = MuPdfLinks.getPageLinks(docHandle, pageHandle, pageBounds);
+            PageLink.resolveByPrintedPage(links, this::getTextImpl, muPdfDocument::getPageCount);
+            return links;
         } finally {
             TempHolder.lock.unlock();
         }
@@ -357,7 +364,8 @@ public class MuPdfPage extends AbstractCodecPage {
             String string = new String(pageAsHtml);
             LOG.d("getPageAsHtml", string);
             return string;
-        } catch (Exception e) {
+        } catch (Exception | OutOfMemoryError e) {
+            // A page whose text does not fit in the heap reads as empty, as one that failed to
             LOG.e(e);
             return "";
         } finally {
@@ -380,6 +388,11 @@ public class MuPdfPage extends AbstractCodecPage {
             String string = new String(pageAsHtml);
             LOG.d("getPageAsHtml WithImages", string);
             return string;
+        } catch (OutOfMemoryError e) {
+            // The pictures come inside the text, as base64, and a scan at full size does not fit
+            // in the heap: the page is taken without them (crash in PDF to text, 10.2.51)
+            LOG.e(e);
+            return getPageHTML();
         } catch (Exception e) {
             LOG.e(e);
             return "";
@@ -402,6 +415,7 @@ public class MuPdfPage extends AbstractCodecPage {
                 return;
             }
             addMarkupAnnotationInternal(docHandle, pageHandle, quadPoints, type.ordinal(), color);
+            muPdfDocument.edited = true;
         } finally {
             TempHolder.lock.unlock();
         }
@@ -445,6 +459,7 @@ public class MuPdfPage extends AbstractCodecPage {
                 return;
             }
             addInkAnnotationInternal(docHandle, pageHandle, color, points, (int) width, alpha);
+            muPdfDocument.edited = true;
         } finally {
             TempHolder.lock.unlock();
         }
@@ -507,11 +522,12 @@ public class MuPdfPage extends AbstractCodecPage {
             TempHolder.lock.unlock();
         }
 
-        LOG.d("text116 size", chars.size());
-
+        // The native side gives no list at all for some broken pages: checked before it is used
         if (TxtUtils.isListEmpty(chars)) {
             return new TextWord[0][0];
         }
+        LOG.d("text116 size", chars.size());
+        chars = withoutOverprint(chars);
 
         ArrayList<TextWord[]> lns = new ArrayList<TextWord[]>();
 
@@ -552,6 +568,43 @@ public class MuPdfPage extends AbstractCodecPage {
             }
         }
 
+        return res;
+    }
+
+    /**
+     * The characters without the copies a PDF prints over themselves. Some PDFs fake bold by
+     * drawing a word twice, the second time a fraction of a point to the side (the bold keywords
+     * of code listings, for one). MuPDF only folds those copies together when it collects styles,
+     * which the text for selection does not ask for, so every such word came twice and a selection
+     * over it was painted twice. A character is a copy when the same character was already placed
+     * within a tenth of its height - MuPDF's own fake-bold distance.
+     */
+    static List<TextChar> withoutOverprint(final List<TextChar> chars) {
+        final Map<Integer, List<TextChar>> placed = new HashMap<Integer, List<TextChar>>();
+        final List<TextChar> res = new ArrayList<TextChar>(chars.size());
+        for (TextChar tc : chars) {
+            final float tolerance = tc.height() * 0.1f;
+            if (tc.c == ' ' || tolerance <= 0) {
+                res.add(tc);
+                continue;
+            }
+            List<TextChar> same = placed.get(tc.c);
+            if (same == null) {
+                same = new ArrayList<TextChar>();
+                placed.put(tc.c, same);
+            }
+            boolean copy = false;
+            for (TextChar before : same) {
+                if (Math.abs(before.left - tc.left) < tolerance && Math.abs(before.bottom - tc.bottom) < tolerance) {
+                    copy = true;
+                    break;
+                }
+            }
+            if (!copy) {
+                same.add(tc);
+                res.add(tc);
+            }
+        }
         return res;
     }
 
@@ -612,6 +665,15 @@ public class MuPdfPage extends AbstractCodecPage {
 
 
     public void update(TextWord wd) {
+        // MuPDF 1.28 keeps the hyphen it draws at a line break as a soft hyphen (U+00AD), older
+        // versions as '-': selection, copy and TTS join a word cut at '-'
+        if (wd.w.indexOf('\u00AD') >= 0) {
+            boolean cut = wd.w.endsWith("\u00AD");
+            wd.w = wd.w.replace("\u00AD", "");
+            if (cut) {
+                wd.w = wd.w + "-";
+            }
+        }
         wd.setOriginal(wd);
         update((RectF) wd);
     }

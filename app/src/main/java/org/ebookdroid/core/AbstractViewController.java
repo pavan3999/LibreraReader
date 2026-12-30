@@ -9,16 +9,22 @@ import android.view.MotionEvent;
 
 import android.util.Pair;
 import com.foobnix.pdf.info.AnnotationsFinder;
+import com.foobnix.pdf.info.wrapper.ReadingPlace;
 import com.foobnix.android.utils.LOG;
 import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.model.AppBook;
+import com.foobnix.model.AppSP;
 import com.foobnix.model.AppState;
+import com.foobnix.pdf.info.wrapper.DocumentController;
 import com.foobnix.pdf.info.R;
+import com.foobnix.pdf.info.model.AnnotationType;
 import com.foobnix.pdf.info.model.BookCSS;
 import com.foobnix.pdf.info.view.AlertDialogs;
 import com.foobnix.sys.AdvGuestureDetector;
 import com.foobnix.sys.TempHolder;
 
+import org.ebookdroid.common.bitmaps.BitmapManager;
+import org.ebookdroid.common.bitmaps.Bitmaps;
 import org.ebookdroid.common.settings.SettingsManager;
 import org.ebookdroid.common.settings.types.DocumentViewMode;
 import org.ebookdroid.common.settings.types.PageAlign;
@@ -171,24 +177,44 @@ public abstract class AbstractViewController extends AbstractComponentController
             // foliate reads no page on the UI thread, where this runs: the book opens at the
             // percentage and the exact place is looked for on a thread of its own
             final boolean later = doc instanceof FoliateDocument && Looper.myLooper() == Looper.getMainLooper();
-            if (!later) {
+            final boolean split = AppSP.get().isCut;
+            if (!later && !split) {
                 final int found = placeOf(doc, bs.cfi, bs.pt, toPage);
                 if (found > 0) {
                     toPage = found - 1;
                 }
             }
 
-            if (AppState.get().isAlwaysOpenOnPage1) {
+            final boolean page1 = DocumentController.openOnPage1(base.getActivity());
+            if (page1) {
                 toPage = 0;
             }
 
 
-            final boolean find = later && !AppState.get().isAlwaysOpenOnPage1;
+            // The words the reader had at the top of the screen are looked for on the page found,
+            // on a thread of its own, and brought to the top: the page alone is only where the
+            // place is, and on another device's layout it may be well down that page
+            final boolean find = !split && !page1
+                                 && (later || TxtUtils.isNotEmpty(bs.pt));
             final String cfi = bs.cfi;
             final String pt = bs.pt;
             goToPage(toPage, bs.x, bs.y);
+            // The view can take the scroll before it has laid the pages out, and it then stops
+            // at the top: the book opened again for the font size stood on page 1. Once laid
+            // out, the page is gone to again.
+            final int opened = toPage;
+            final float x = bs.x;
+            final float y = bs.y;
+            if (opened > 0 && getBase().getDocumentModel().getCurrentViewPageIndex() != opened) {
+                LOG.d("show: on", getBase().getDocumentModel().getCurrentViewPageIndex(), "not", opened);
+                getView().getView().post(() -> {
+                    if (getBase().getDocumentModel().getCurrentViewPageIndex() != opened) {
+                        goToPage(opened, x, y);
+                    }
+                });
+            }
             if (find) {
-                goToPlaceLater(doc, cfi, pt, bs.x, toPage);
+                goToPlaceLater(doc, later, cfi, pt, bs.x, toPage);
             }
 
         }
@@ -215,19 +241,48 @@ public abstract class AbstractViewController extends AbstractComponentController
      * The place is taken before the book is opened at the percentage: that clears it for the page
      * opened at, and the save that follows writes that page's own.
      */
-    private void goToPlaceLater(final CodecDocument doc, final String cfi, final String pt, final float x,
-                                final int opened) {
-        if (TxtUtils.isEmpty(cfi) && TxtUtils.isEmpty(pt)) {
+    private void goToPlaceLater(final CodecDocument doc, final boolean findPage, final String cfi, final String pt,
+                                final float x, final int opened) {
+        // null while the decode service is not up yet: nothing to look in (NPE in 10.2.51)
+        if (doc == null || TxtUtils.isEmpty(cfi) && TxtUtils.isEmpty(pt)) {
             return;
         }
         new Thread(() -> {
-            final int found = placeOf(doc, cfi, pt, opened);
-            if (found <= 0 || found - 1 == opened) {
+            int found = findPage ? placeOf(doc, cfi, pt, opened) : -1;
+            if (found <= 0) {
+                found = opened + 1;
+            }
+            // The page found by the CFI or the page text, or a page either side of it: the words
+            // were taken from the top of the screen, which can be in the page above the current one
+            int page = found;
+            float y = ReadingPlace.topOf(ReadingPlace.words(doc, found - 1), pt);
+            for (int near : new int[]{found - 1, found + 1}) {
+                if (y >= 0 || near < 1 || near > getBase().getDocumentModel().getPageCount()) {
+                    continue;
+                }
+                y = ReadingPlace.topOf(ReadingPlace.words(doc, near - 1), pt);
+                if (y >= 0) {
+                    page = near;
+                }
+            }
+            if (y < 0 && TxtUtils.isNotEmpty(pt)) {
+                // Not where the percentage and the usual ten pages put it: further out
+                final int wide = doc.findBookmarkPage(found, null, pt, ReadingPlace.WIDE_RANGE);
+                if (wide > 0) {
+                    page = wide;
+                    y = ReadingPlace.topOf(ReadingPlace.words(doc, wide - 1), pt);
+                    LOG.d("goToPlaceLater wide", found, "->", wide, y);
+                }
+            }
+            if (y < 0 && page - 1 == opened) {
                 return;
             }
+            final int to = page - 1;
+            final float top = Math.max(0f, y);
+            LOG.d("goToPlaceLater", opened, "->", to, top);
             base.getActivity().runOnUiThread(() -> {
                 if (getBase().getDocumentModel().getCurrentViewPageIndex() == opened) {
-                    goToPage(found - 1, x, 0);
+                    goToPage(to, x, top);
                 }
             });
         }, "@T PlaceFind").start();
@@ -237,6 +292,11 @@ public abstract class AbstractViewController extends AbstractComponentController
         if (page != null) {
             final PointF pos = viewState.getPositionOnPage(page);
             SettingsManager.positionChanged(pos.x, pos.y);
+            // The place in words follows the scroll within a page, not only page turns
+            final com.foobnix.sys.VerticalModeController dc = base != null ? base.getListener() : null;
+            if (dc != null) {
+                dc.onPositionMoved();
+            }
         }
     }
 
@@ -281,6 +341,22 @@ public abstract class AbstractViewController extends AbstractComponentController
     @Override
     public final void updateMemorySettings() {
         EventPool.newEventReset(this, null, false).process();
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * @see org.ebookdroid.ui.viewer.IViewController#recycleHiddenPages()
+     */
+    @Override
+    public final void recycleHiddenPages() {
+        final List<Bitmaps> bitmapsToRecycle = new ArrayList<Bitmaps>();
+        for (final Page page : getBase().getDocumentModel().getPages()) {
+            if (page.index.viewIndex < firstVisiblePage || page.index.viewIndex > lastVisiblePage) {
+                page.nodes.recycleAll(bitmapsToRecycle, true);
+            }
+        }
+        BitmapManager.release(bitmapsToRecycle);
     }
 
     public final int getScrollX() {
@@ -619,6 +695,66 @@ public abstract class AbstractViewController extends AbstractComponentController
         base.getDocumentController().redrawView();
     }
 
+    /** Where an annotation stands on screen, or null when its page is not laid out. */
+    public final RectF annotationOnScreen(final Annotation annotation) {
+        final Page page = base.getDocumentModel().getPageByDocIndex(annotation.getPage() - 1);
+        if (page == null) {
+            return null;
+        }
+        final RectF rect = page.getPageRegion(page.getBounds(base.getZoomModel().getZoom()), new RectF(annotation));
+        if (rect != null) {
+            rect.offset(-getScrollX(), -getScrollY());
+        }
+        return rect;
+    }
+
+    /** The annotations a box on screen reaches, each with where it stands on screen. */
+    public final List<Pair<Annotation, RectF>> annotationsIn(final RectF screen) {
+        final List<Pair<Annotation, RectF>> found = new ArrayList<>();
+        final float zoom = base.getZoomModel().getZoom();
+        final RectF rect = new RectF(screen);
+        rect.offset(getScrollX(), getScrollY());
+        for (final Page page : model.getPages(firstVisiblePage, lastVisiblePage + 1)) {
+            final RectF bounds = page.getBounds(zoom);
+            if (!RectF.intersects(bounds, rect) || page.annotations == null) {
+                continue;
+            }
+            for (final Annotation a : page.annotations) {
+                if (!com.foobnix.pdf.info.wrapper.DocumentController.isPickable(a)) {
+                    continue;
+                }
+                final RectF onScreen = page.getPageRegion(bounds, new RectF(a));
+                if (onScreen != null && RectF.intersects(onScreen, rect)) {
+                    onScreen.offset(-getScrollX(), -getScrollY());
+                    found.add(new Pair<>(a, onScreen));
+                }
+            }
+        }
+        return found;
+    }
+
+    /** The drawing under a point on screen, or null; links and notes are passed over. */
+    public final Annotation drawingAt(final float x, final float y) {
+        final float zoom = base.getZoomModel().getZoom();
+        final RectF rect = new RectF(x, y, x, y);
+        rect.offset(getScrollX(), getScrollY());
+        for (final Page page : model.getPages(firstVisiblePage, lastVisiblePage + 1)) {
+            final RectF bounds = page.getBounds(zoom);
+            if (!RectF.intersects(bounds, rect) || page.annotations == null) {
+                continue;
+            }
+            // The last one drawn first: where drawings overlap, it is the one on top
+            for (int i = page.annotations.size() - 1; i >= 0; i--) {
+                final Annotation a = page.annotations.get(i);
+                final RectF onScreen = page.getPageRegion(bounds, new RectF(a));
+                if (a.type.isDrawing() && onScreen != null && RectF.intersects(onScreen, rect)) {
+                    return a;
+                }
+            }
+        }
+        return null;
+    }
+
     public final Annotation isAnnotationTap(final float x, final float y) {
 
         final float zoom = base.getZoomModel().getZoom();
@@ -632,6 +768,12 @@ public abstract class AbstractViewController extends AbstractComponentController
                     continue;
                 }
                 for (Annotation a : page.annotations) {
+                    if (a.type == AnnotationType.LINK || a.type == AnnotationType.POPUP
+                            || a.type == AnnotationType.WIDGET) {
+                        // PDFium lists a page's links with its annotations: a tap on one goes to
+                        // the link, not to the drawing panel
+                        continue;
+                    }
                     RectF wordRect = page.getPageRegion(bounds, new RectF(a));
                     if (wordRect == null) {
                         continue;
@@ -693,6 +835,26 @@ public abstract class AbstractViewController extends AbstractComponentController
                     }
                 }
                 return false;
+            }
+        }
+        return false;
+    }
+
+    /** Whether a link to a page of the book is under the point. */
+    public boolean isInternalLinkTap(final float x, final float y) {
+        final float zoom = base.getZoomModel().getZoom();
+        final RectF rect = new RectF(x, y, x, y);
+        rect.offset(getScrollX(), getScrollY());
+        for (final Page page : model.getPages(firstVisiblePage, lastVisiblePage + 1)) {
+            final RectF bounds = page.getBounds(zoom);
+            if (!RectF.intersects(bounds, rect) || LengthUtils.isEmpty(page.links)) {
+                continue;
+            }
+            for (final PageLink link : page.links) {
+                final RectF linkRect = link == null || link.url != null ? null : page.getLinkSourceRect(bounds, link);
+                if (linkRect != null && RectF.intersects(linkRect, rect)) {
+                    return true;
+                }
             }
         }
         return false;

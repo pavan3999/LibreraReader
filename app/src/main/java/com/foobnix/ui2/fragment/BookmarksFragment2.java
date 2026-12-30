@@ -1,6 +1,6 @@
 package com.foobnix.ui2.fragment;
 
-import android.net.Uri;
+import android.app.AlertDialog;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -15,6 +15,7 @@ import android.widget.ImageView;
 import android.widget.PopupMenu;
 import android.widget.TextView;
 
+import androidx.core.util.Consumer;
 import androidx.core.util.Pair;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -25,6 +26,7 @@ import com.foobnix.android.utils.ResultResponse;
 import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.model.AppBookmark;
 import com.foobnix.model.AppState;
+import com.foobnix.pdf.info.EpubEngineMenu;
 import com.foobnix.pdf.info.BookmarksData;
 import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.pdf.info.R;
@@ -92,7 +94,12 @@ public class BookmarksFragment2 extends UIFragment<AppBookmark> {
 
             @Override
             public boolean onResultRecive(AppBookmark result) {
-                FileInformationDialog.showFileInfoDialog(getActivity(), new File(result.getPath()), null);
+                chooseBook(result, path -> {
+                    // A book on added storage has no file to tell about
+                    if (!ExtUtils.isExteralSD(path)) {
+                        FileInformationDialog.showFileInfoDialog(getActivity(), new File(path), null);
+                    }
+                });
                 return true;
             }
         });
@@ -307,18 +314,31 @@ public class BookmarksFragment2 extends UIFragment<AppBookmark> {
         }
     };
 
+    /** The book of a bookmark; of a moved one, which of the Library books of its name is meant. */
+    private void chooseBook(AppBookmark bookmark, Consumer<String> onBook) {
+        final List<String> books = bookmark.movedTo;
+        if (books == null || books.size() < 2) {
+            onBook.accept(bookmark.getPath());
+            return;
+        }
+        final String[] names = new String[books.size()];
+        for (int i = 0; i < names.length; i++) {
+            names[i] = ExtUtils.getBookKey(books.get(i));
+        }
+        new AlertDialog.Builder(getActivity())
+                .setTitle(R.string.open_file)
+                .setItems(names, (dialog, which) -> onBook.accept(books.get(which)))
+                .show();
+    }
+
     ResultResponse<AppBookmark> onItemClickListener = new ResultResponse<AppBookmark>() {
 
         @Override
         public boolean onResultRecive(AppBookmark result) {
+            EpubEngineMenu.hintForMark(getContext(), result);
             String text = bookmarksEditSearch.getText().toString().toLowerCase(Locale.US).trim();
             if (TxtUtils.isNotEmpty(text) || AppState.get().bookmarksMode == AppState.BOOKMARK_MODE_BY_DATE) {
-                if (ExtUtils.doifFileExists(getContext(), result.getPath())) {
-                    final File file = new File(result.getPath());
-                    ExtUtils.showDocumentWithoutDialog2(getActivity(), Uri.fromFile(file), result.getPercent(), null,
-                                                        result.text, result.pt);
-
-                }
+                chooseBook(result, path -> ExtUtils.openBookmark(getActivity(), path, result));
             } else {
                 bookmarksEditSearch.setText(BOOK_PREFIX + " " + result.getPath());
                 populate();

@@ -110,6 +110,7 @@ public class Tags2 {
 
         return array.toList()
                     .stream()
+                    .filter(o -> o instanceof String)
                     .map(o -> (String) o)
                     .collect(Collectors.toList());
     }
@@ -118,7 +119,11 @@ public class Tags2 {
         LinkedJSONObject obj = IO.readJsonObject(AppProfile.syncTags2);
         for (String allTag : obj.keySet()) {
             boolean isCurrentTag = tags.contains(allTag);
-            JSONArray array = obj.getJSONArray(allTag);
+            JSONArray array = obj.optJSONArray(allTag);
+            if (array == null) {
+                array = new JSONArray();
+                obj.put(allTag, array);
+            }
             int index = getIndex(array, file.getPath());
 
             if (isCurrentTag) {
@@ -132,6 +137,51 @@ public class Tags2 {
         }
         IO.writeObjSync(AppProfile.syncTags2, obj);
         LOG.d("Tags2", "addTags", file, tags);
+    }
+
+    /**
+     * Adds the tags of a legacy JSON backup - "TAGS": [{"path": ..., "tag": "a,b,"}], the
+     * library's tag column as it was - to the tag store, keeping every tag and book already
+     * there (issue 1707: they were read and thrown away).
+     */
+    public static void importLegacyTags(JSONArray legacy) {
+        if (legacy == null || legacy.length() == 0) {
+            return;
+        }
+        // An app-Tags.json not migrated yet never would be once app-Tags2.json exists
+        migration();
+        LinkedJSONObject obj = IO.readJsonObject(AppProfile.syncTags2);
+        int added = 0;
+        for (int i = 0; i < legacy.length(); i++) {
+            LinkedJSONObject it = legacy.optJSONObject(i);
+            if (it == null) {
+                continue;
+            }
+            String path = it.optString("path", "");
+            String tagsLine = it.optString("tag", "");
+            if (path.isEmpty() || tagsLine.isEmpty()) {
+                continue;
+            }
+            for (String tag : tagsLine.split(",")) {
+                tag = tag.trim();
+                if (tag.isEmpty()) {
+                    continue;
+                }
+                JSONArray array = obj.optJSONArray(tag);
+                if (array == null) {
+                    array = new JSONArray();
+                    obj.put(tag, array);
+                }
+                if (getIndex(array, path) < 0) {
+                    array.put(path);
+                    added++;
+                }
+            }
+        }
+        if (added > 0) {
+            IO.writeObjSync(AppProfile.syncTags2, obj);
+        }
+        LOG.d("Tags2", "importLegacyTags", legacy.length(), "added", added);
     }
 
     public static int getIndex(JSONArray array, String value) {
@@ -201,6 +251,28 @@ public class Tags2 {
         }
     }
 
+    /** A book was moved: its tags go with it. */
+    static void moveFile(String from, String to) {
+        final LinkedJSONObject obj = IO.readJsonObject(AppProfile.syncTags2);
+        boolean changed = false;
+        for (String tag : obj.keySet()) {
+            final JSONArray array = obj.optJSONArray(tag);
+            final int index = getIndex(array, from);
+            if (index < 0) {
+                continue;
+            }
+            if (getIndex(array, to) < 0) {
+                array.put(index, to);
+            } else {
+                array.remove(index);
+            }
+            changed = true;
+        }
+        if (changed) {
+            IO.writeObjSync(AppProfile.syncTags2, obj);
+        }
+    }
+
     public static void updateTagsDB() {
 
         LOG.d("Tags2", "updateTagsDB");
@@ -215,8 +287,11 @@ public class Tags2 {
         LinkedJSONObject obj = IO.readJsonObject(AppProfile.syncTags2);
         Map<File, Set<String>> mapTags = new LinkedHashMap<>();
         for (String tag : obj.keySet()) {
-            for (Object fileO : obj.getJSONArray(tag)
-                                   .toList()) {
+            final JSONArray files = obj.optJSONArray(tag);
+            if (files == null) {
+                continue;
+            }
+            for (Object fileO : files.toList()) {
                 mapTags.computeIfAbsent(new File(fileO.toString()), k -> new HashSet<>())
                        .add(tag);
             }

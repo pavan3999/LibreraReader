@@ -15,6 +15,7 @@ import android.text.TextUtils;
 import android.util.AttributeSet;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
@@ -156,7 +157,7 @@ public class SlidingTabLayout extends HorizontalScrollView {
      */
     /** The tint the floating chrome is painted in: the colour, with the page kept showing. */
     public static int floatingTint(int color) {
-        return setColorAlpha(color, AppsConfig.APP_TRANSPARENCY);
+        return setColorAlpha(color, TintUtil.panelAlpha());
     }
 
     public void setTabsBackground(int color) {
@@ -169,7 +170,7 @@ public class SlidingTabLayout extends HorizontalScrollView {
         }
         boolean ink = AppState.get().appTheme == AppState.THEME_INK;
         floatingPill = new GradientDrawable();
-        floatingPill.setColor(ink ? pageColor() : setColorAlpha(color, AppsConfig.APP_TRANSPARENCY));
+        floatingPill.setColor(ink ? pageColor() : setColorAlpha(color, TintUtil.panelAlpha()));
         if (ink) {
             floatingPill.setStroke(Dips.DP_1, TintUtil.color);
         }
@@ -292,6 +293,70 @@ public class SlidingTabLayout extends HorizontalScrollView {
 
     private boolean isInkOnPage() {
         return AppState.get().appTheme == AppState.THEME_INK && !tabsOnTint;
+    }
+
+    private android.animation.ValueAnimator iconSpin;
+    private TextView spinningTab;
+    private Drawable spinningWas;
+
+    /**
+     * The tab's icon swapped for another that turns, for as long as something it stands for is
+     * running (the Sync tab while a sync runs). Drawn the size and colour its own icon was.
+     */
+    public void spinTabIcon(int index, int iconRes) {
+        stopTabIcon();
+        final View view = getmTabStrip() == null ? null : getmTabStrip().getChildAt(index);
+        if (!(view instanceof TextView)) {
+            return;
+        }
+        final TextView tab = (TextView) view;
+        final int slot = myPOS == POS_VERTICAL ? 1 : 0;
+        final Drawable was = tab.getCompoundDrawables()[slot];
+        if (was == null) {
+            return;
+        }
+        final Drawable icon = ContextCompat.getDrawable(getContext(), iconRes);
+        if (icon == null) {
+            return;
+        }
+        icon.mutate();
+        if (!isInkOnPage()) {
+            TintUtil.setDrawableTint(icon, Color.WHITE);
+        }
+        final android.graphics.drawable.RotateDrawable turning = new android.graphics.drawable.RotateDrawable();
+        turning.setDrawable(icon);
+        turning.setFromDegrees(0);
+        turning.setToDegrees(360);
+        turning.setBounds(was.getBounds());
+        setTabIcon(tab, slot, turning);
+
+        spinningTab = tab;
+        spinningWas = was;
+        iconSpin = android.animation.ValueAnimator.ofInt(0, 10000);
+        iconSpin.setDuration(1000);
+        iconSpin.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+        iconSpin.setInterpolator(new android.view.animation.LinearInterpolator());
+        iconSpin.addUpdateListener(a -> turning.setLevel((Integer) a.getAnimatedValue()));
+        iconSpin.start();
+    }
+
+    /** The turning icon put back to the tab's own. */
+    public void stopTabIcon() {
+        if (iconSpin != null) {
+            iconSpin.cancel();
+            iconSpin = null;
+        }
+        if (spinningTab != null && spinningWas != null) {
+            setTabIcon(spinningTab, myPOS == POS_VERTICAL ? 1 : 0, spinningWas);
+        }
+        spinningTab = null;
+        spinningWas = null;
+    }
+
+    private static void setTabIcon(TextView tab, int slot, Drawable icon) {
+        final Drawable[] all = tab.getCompoundDrawables();
+        all[slot] = icon;
+        tab.setCompoundDrawables(all[0], all[1], all[2], all[3]);
     }
 
     private void setTabPatch(View tab, boolean isSelected) {
@@ -608,6 +673,16 @@ public class SlidingTabLayout extends HorizontalScrollView {
                     params.leftMargin = params.rightMargin = Dips.DP_2;
                 }
                 getmTabStrip().addView(tabView, params);
+
+                // With a TV remote, LEFT on the first tab and RIGHT on the last one stay on the
+                // bar: focus search would otherwise jump up into the page above it.
+                if (isFloating() && (i == 0 || i == adapter.getCount() - 1)) {
+                    final boolean first = i == 0;
+                    final boolean last = i == adapter.getCount() - 1;
+                    tabView.setOnKeyListener((v, keyCode, event) ->
+                            first && keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                                    || last && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT);
+                }
 
             }
         }

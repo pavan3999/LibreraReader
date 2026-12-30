@@ -5,12 +5,12 @@ import android.graphics.Bitmap;
 import com.foobnix.android.utils.LOG;
 import com.foobnix.ext.CacheZipUtils;
 import com.foobnix.ext.CacheZipUtils.CacheDir;
+import com.foobnix.ext.ConvertedBooks;
 import com.foobnix.model.AppSP;
 import com.foobnix.pdf.info.AppsConfig;
 import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.sys.TempHolder;
 
-import org.ebookdroid.BookType;
 import org.ebookdroid.droids.mupdf.codec.exceptions.MuPdfPasswordException;
 import org.ebookdroid.droids.mupdf.codec.exceptions.MuPdfPasswordRequiredException;
 import org.ebookdroid.ui.viewer.VerticalViewActivity;
@@ -79,6 +79,9 @@ public abstract class AbstractCodecContext implements CodecContext {
     @Override
     public CodecDocument openDocument(String fileNameOriginal, String password) {
         LOG.d("Open-Document", fileNameOriginal);
+        // The converted book and the saved page counts go into the cache folders: the app's folder
+        // may have been deleted since the app started
+        CacheZipUtils.createAllCacheDirs();
         // TempHolder.loadingCancelled = false;
         if (ExtUtils.isZip(fileNameOriginal)) {
             LOG.d("Open-Document ZIP", fileNameOriginal);
@@ -88,10 +91,8 @@ public abstract class AbstractCodecContext implements CodecContext {
         LOG.d("Open-Document 2 LANG:", AppSP.get().hypenLang, fileNameOriginal);
 
         File cacheFileName = getCacheFileName(fileNameOriginal + getFileNameSalt(fileNameOriginal));
-        if (!BookType.ODT.is(fileNameOriginal)) {
-            CacheZipUtils.removeFiles(CacheZipUtils.CACHE_BOOK_DIR.listFiles(), cacheFileName);
-            CacheZipUtils.removeDirs(CacheZipUtils.CACHE_BOOK_DIR.listFiles(), new File(cacheFileName+"-source"));
-        }
+        // The books opened before this one stay converted, so going back to one is quick
+        ConvertedBooks.keep(CacheZipUtils.CACHE_BOOK_DIR, cacheFileName);
 
         if (cacheFileName != null && cacheFileName.isFile()) {
             LOG.d("Open-Document from cache", fileNameOriginal);
@@ -101,7 +102,7 @@ public abstract class AbstractCodecContext implements CodecContext {
         CacheZipUtils.cacheLock2.lock();
         CacheZipUtils.createAllCacheDirs();
         try {
-            String fileName = CacheZipUtils.extracIfNeed(fileNameOriginal, CacheDir.ZipApp).unZipPath;
+            String fileName = CacheZipUtils.extracIfNeed(fileNameOriginal, CacheDir.ZipOpen).unZipPath;
             LOG.d("Open-Document extract", fileName);
             if (!ExtUtils.isValidFile(fileName)) {
                 LOG.d( "isValidFile",fileName);

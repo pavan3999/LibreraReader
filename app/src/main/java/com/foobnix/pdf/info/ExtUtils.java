@@ -40,6 +40,7 @@ import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.os.EnvironmentCompat;
+import androidx.core.util.Consumer;
 import androidx.fragment.app.FragmentActivity;
 
 import com.bumptech.glide.Glide;
@@ -52,7 +53,6 @@ import com.foobnix.android.utils.Intents;
 import com.foobnix.android.utils.Keyboards;
 import com.foobnix.android.utils.LOG;
 import com.foobnix.android.utils.ResultResponse2;
-import com.foobnix.android.utils.Safe;
 import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.android.utils.Views;
 import com.foobnix.dao2.FileMeta;
@@ -88,6 +88,7 @@ import java.io.File;
 import java.io.FileFilter;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.text.DecimalFormat;
@@ -113,9 +114,9 @@ public class ExtUtils {
     public final static List<String> browseExts = BookType.getAllSupportedExtensions();
     public final static List<String> AUDIO = Arrays.asList(".mp3", ".mp4", ".wav", ".ogg", ".m4a", ".m4b", ".flac");
     private static final String IMAGE_PNG_BASE64 = "data:image/png;base64,";
-    private static final String IMAGE_JPEG_BASE64 = "data:image/jpeg;base64,";
-    private static final String IMAGE_BEGIN = "<image-begin>";
-    private static final String IMAGE_END = "<image-end>";
+    public static final String IMAGE_JPEG_BASE64 = "data:image/jpeg;base64,";
+    public static final String IMAGE_BEGIN = "<image-begin>";
+    public static final String IMAGE_END = "<image-end>";
     public static Map<String, String> mimeCache = new HashMap<String, String>();
     public static List<String> seachExts = new ArrayList<String>();
     static List<String> video = Arrays.asList(".webm",
@@ -276,6 +277,7 @@ public class ExtUtils {
             result.add(".mhtml");
             result.add(".shtml");
             result.add(".md");
+            result.add(".chm");
             if (!AppState.get().supportZIP) {
                 result.add(".txt.zip");
             }
@@ -285,6 +287,7 @@ public class ExtUtils {
             result.add(".mobi");
             result.add(".azw");
             result.add(".azw3");
+            result.add(".lit");
         }
         if (AppState.get().supportCBZ) {
             result.add(".cbz");
@@ -316,30 +319,65 @@ public class ExtUtils {
     }
 
     public static void openFile(Activity a, FileMeta meta) {
-        File file = new File(meta.getPath());
+        withLocalFile(a, meta, file -> openLocalFile(a, file));
+    }
 
-        String safPath = ExtUtils.isExteralSD(meta.getPath()) ? meta.getPath() : null;
+    /** Opens a book at its bookmark; a book on added storage from its copy, as openFile does. */
+    public static void openBookmark(Activity a, String path, AppBookmark bookmark) {
+        withLocalFile(a, new FileMeta(path), file -> {
+            if (doifFileExists(a, file)) {
+                showDocumentWithoutDialog2(a, Uri.fromFile(file), bookmark.getPercent(), null,
+                                           bookmark.text, bookmark.pt);
+            }
+        });
+    }
+
+    private static void withLocalFile(Activity a, FileMeta meta, Consumer<File> onFile) {
+        final File file = new File(meta.getPath());
+
         // A book from the history, known by a path the app may no longer read: through a folder
         // the user handed over it is still there to open.
-        if (safPath == null && !file.canRead() && !Android6.canWrite(a)) {
-            safPath = getSafUriForPath(a, meta.getPath());
-            LOG.d("openFile by storage", meta.getPath(), safPath);
+        final boolean storageBook = ExtUtils.isExteralSD(meta.getPath());
+        if (!storageBook && (file.canRead() || Android6.canWrite(a))) {
+            onFile.accept(file);
+            return;
         }
 
-        if (safPath != null) {
-            LOG.d("openFile isExteralSD");
-            // The reader opens a file, and files everything it learns about the book - where you
-            // are in it, what you marked - under the path it opened. So a storage book is read
-            // from a copy of its own that keeps the same path every time, rather than from a
-            // scratch file that the next book opened would throw away.
-            file = CacheZipUtils.getSafBookCopy(a, safPath,
-                    safPath.equals(meta.getPath()) ? safCacheName(meta) : file.getName());
-            if (file == null) {
-                Toast.makeText(a, R.string.incorrect_value, Toast.LENGTH_SHORT).show();
-                return;
+        // The copy reads the book through the storage provider, which can take seconds (a cloud
+        // provider downloads it): off the main thread, or the app hangs (ANR).
+        new ProgressTask<File>() {
+            @Override public Context getContext() {
+                return a;
             }
-        }
 
+            @Override protected File doInBackground(Object... params) {
+                String safPath = storageBook ? meta.getPath() : getSafUriForPath(a, meta.getPath());
+                if (safPath == null) {
+                    return file;
+                }
+                LOG.d("openFile isExteralSD", meta.getPath(), safPath);
+                // The reader opens a file, and files everything it learns about the book - where
+                // you are in it, what you marked - under the path it opened. So a storage book is
+                // read from a copy of its own that keeps the same path every time, rather than
+                // from a scratch file that the next book opened would throw away.
+                return CacheZipUtils.getSafBookCopy(a, safPath,
+                        safPath.equals(meta.getPath()) ? safCacheName(meta) : file.getName());
+            }
+
+            @Override protected void onPostExecute(File copy) {
+                if (a.isFinishing() || a.isDestroyed()) {
+                    return;
+                }
+                if (copy == null) {
+                    Toast.makeText(a, R.string.incorrect_value, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                onFile.accept(copy);
+            }
+        }.execute();
+    }
+
+    private static void openLocalFile(Activity a, File file) {
         if (ExtUtils.doifFileExists(a, file)) {
 
             if (ExtUtils.isZip(file)) {
@@ -968,12 +1006,6 @@ public class ExtUtils {
                 return true;
             }
         }
-        // LibreraX remembered but no longer installed cannot open the book: the reader is asked
-        // which mode to open it in instead, as with no mode remembered
-        if (AppState.get().isRememberMode && AppSP.get().readingMode == AppState.READING_MODE_LIBRERAX
-                && !LibreraX.isInstalled(c)) {
-            AppState.get().isRememberMode = false;
-        }
         if (AppState.get().isRememberMode) {
             showDocumentWithoutDialog(c, file, null);
             return true;
@@ -1117,9 +1149,9 @@ public class ExtUtils {
         librerax.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 dialog.dismiss();
-                LibreraX.rememberView();
-                AppSP.get().readingMode = AppState.READING_MODE_LIBRERAX;
-                showDocumentWithoutDialog(c, file, null);
+                // For this one opening: LibreraX is never the mode books open in
+                AppState.get().isRememberMode = false;
+                LibreraX.open(c, Uri.fromFile(file), 0f, null);
             }
         });
 
@@ -1157,11 +1189,11 @@ public class ExtUtils {
     // bookmarkText and bookmarkPageText find the page near the percent, see DocumentController.getBookmarkPage
     public static void showDocumentWithoutDialog2(final Context c, final Uri uri, final float percent, final String playList,
                                                   final String bookmarkText, final String bookmarkPageText) {
-        Safe.run(new Runnable() {
+        Views.handler.post(new Runnable() {
             @Override public void run() {
                 showDocumentInner(c, uri, percent, playList, bookmarkText, bookmarkPageText);
             }
-        }, true);
+        });
     }
 
     public static void showDocumentInner(final Context c, final Uri uri, final float percent, String playlist) {
@@ -1176,18 +1208,13 @@ public class ExtUtils {
         }
         LOG.d("showDocumentWithoutDialog2", uri.getPath(), percent, playlist);
 
-        if (AppSP.get().readingMode == AppState.READING_MODE_LIBRERAX && TxtUtils.isEmpty(playlist)
-                && !uri.getPath().endsWith(Playlists.L_PLAYLIST)) {
-            LibreraX.open(c, uri, percent, TxtUtils.isNotEmpty(bookmarkPageText) ? bookmarkPageText : bookmarkText);
-            return;
-        }
-
         if (AppSP.get().readingMode == AppState.READING_MODE_BOOK) {
             openHorizontalView(c, uri, percent, playlist, bookmarkText, bookmarkPageText);
             return;
         }
 
         final Intent intent = new Intent(c, VerticalViewActivity.class);
+        DocumentController.markReopened(intent);
         try {
             intent.putExtra(PasswordDialog.EXTRA_APP_PASSWORD,
                             ((Activity) c).getIntent().getStringExtra(PasswordDialog.EXTRA_APP_PASSWORD));
@@ -1214,16 +1241,31 @@ public class ExtUtils {
      * back to the paged one.
      */
     public static void switchReadingMode(final Activity a, final DocumentController dc) {
+        switchReadingMode(a, dc, AppSP.get().readingMode == AppState.READING_MODE_BOOK
+                ? AppState.READING_MODE_SCROLL : AppState.READING_MODE_BOOK);
+    }
+
+    /**
+     * The open book again in another mode, at the same place: vertical, paged or musician's, or
+     * in LibreraX, which it is opened in this once and which never becomes the mode.
+     */
+    public static void switchReadingMode(final Activity a, final DocumentController dc, final int mode) {
         if (dc == null || dc.getCurrentBook() == null) {
             return;
         }
         final File file = dc.getCurrentBook();
         final String playlist = a.getIntent().getStringExtra(DocumentController.EXTRA_PLAYLIST);
-        dc.onCloseActivityFinal(new Runnable() {
+        final float percent = dc.getPercentage();
+        dc.closeWithAnnotationsSaved(new Runnable() {
 
             @Override public void run() {
-                AppSP.get().readingMode = AppSP.get().readingMode == AppState.READING_MODE_BOOK
-                        ? AppState.READING_MODE_SCROLL : AppState.READING_MODE_BOOK;
+                if (mode == AppState.READING_MODE_LIBRERAX) {
+                    LibreraX.open(a, Uri.fromFile(file), percent, null);
+                    return;
+                }
+                AppSP.get().readingMode = mode;
+                // The same book in the other mode keeps its place, also with "open on page 1"
+                DocumentController.reopenNext();
                 showDocumentWithoutDialog(a, file, playlist);
             }
         });
@@ -1257,6 +1299,7 @@ public class ExtUtils {
 
         final Intent intent = new Intent(c, HorizontalViewActivity.class);
         intent.setData(checkPlaylisturi(uri, intent, playlist));
+        DocumentController.markReopened(intent);
 
         try {
             intent.putExtra(PasswordDialog.EXTRA_APP_PASSWORD,
@@ -1314,7 +1357,63 @@ public class ExtUtils {
         }
     }
 
+    /**
+     * A name from outside - a shared file's, a server's, an OPDS feed's - as a plain file name in
+     * the folder it is saved to: without folders in it, so it cannot reach out of that folder.
+     */
+    public static String safeFileName(String name, String fallback) {
+        if (name != null) {
+            name = name.substring(Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1);
+            name = TxtUtils.fixFileName(name).trim();
+        }
+        if (TxtUtils.isEmpty(name) || ".".equals(name) || "..".equals(name)) {
+            return fallback;
+        }
+        return name;
+    }
+
+    /**
+     * Whether a file is in the app's own private storage, which is never handed to another app.
+     * The provider covers the whole file system, for books on any card, so the check is here: a
+     * path another app passed in - OpenerActivity opens "file://" paths with "open with" - would
+     * otherwise come back to it as a readable and writable content URI.
+     */
+    public static boolean isAppPrivateFile(Context a, File file) {
+        try {
+            final String path = file.getCanonicalPath() + "/";
+            final String cache = a.getCacheDir().getCanonicalPath() + "/";
+            if (path.startsWith(cache)) {
+                return false;
+            }
+            if (path.startsWith(new File(a.getApplicationInfo().dataDir).getCanonicalPath() + "/")) {
+                return true;
+            }
+            // The storage kept apart for before the device is unlocked
+            return Build.VERSION.SDK_INT >= 24 && a.getApplicationInfo().deviceProtectedDataDir != null
+                    && path.startsWith(new File(a.getApplicationInfo().deviceProtectedDataDir).getCanonicalPath() + "/");
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
+    /**
+     * Whether a file is anywhere in the app's internal data, its cache included: isAppPrivateFile
+     * lets the cache through, for the copies the app shares itself. This one is for paths that
+     * come from outside: from another app, or from the profile on shared storage.
+     */
+    public static boolean isInAppDataDir(Context a, File file) {
+        try {
+            return isAppPrivateFile(a, file)
+                    || (file.getCanonicalPath() + "/").startsWith(a.getCacheDir().getCanonicalPath() + "/");
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
     public static Uri getUriProvider(Context a, File file) {
+        if (isAppPrivateFile(a, file)) {
+            throw new IllegalArgumentException("Private file is not shared: " + file);
+        }
         Uri uriForFile = null;
         // if (Apps.getTargetSdkVersion(a) >= 24) {
         // if (Apps.getTargetSdkVersion(a) >= 24) {
@@ -1382,8 +1481,14 @@ public class ExtUtils {
 
     private static void sharePage(final Activity a, final File file, int page, String pageUrl) {
 
+        // The snapshot shared last time. The path is read back from the settings on shared
+        // storage, so only a file in the snapshots' own folder is taken for it.
         if (AppState.get().fileToDelete != null) {
-            new File(AppState.get().fileToDelete).delete();
+            final File old = new File(AppState.get().fileToDelete);
+            if (CacheZipUtils.ATTACHMENTS_CACHE_DIR != null
+                    && CacheZipUtils.ATTACHMENTS_CACHE_DIR.equals(old.getParentFile())) {
+                old.delete();
+            }
         }
 
         if (TxtUtils.isEmpty(pageUrl)) {
@@ -1664,7 +1769,7 @@ public class ExtUtils {
             @Override protected Object doInBackground(Object... params) {
                 try {
                     return openPDFInTextReflowAsync(a, file, handler);
-                } catch (RuntimeException e) {
+                } catch (RuntimeException | OutOfMemoryError e) {
                     LOG.e(e);
                     return null;
                 }
@@ -1698,9 +1803,9 @@ public class ExtUtils {
                         }
                     };
                     if (dc != null) {
-                        dc.onCloseActivityFinal(run);
+                        dc.closeWithAnnotationsSaved(run);
                     } else {
-                        Safe.run(run);
+                        Views.handler.post(run);
                     }
                 }
             }
@@ -2135,21 +2240,110 @@ public class ExtUtils {
         return count;
     }
 
+    /**
+     * Takes out the books whose files are gone. Each folder is read once, several at a time, and
+     * the books looked up in it: asked one by one, the 7688 books of a library (in 1048 folders)
+     * took 9 s on a phone's shared storage on the app's start. A book not in its folder's
+     * listing - named in another case, the storage not minding case, or its folder unreadable -
+     * is still asked about itself.
+     */
     public static void removeNotFound(List<FileMeta> all) {
-        Iterator<FileMeta> iterator = all.iterator();
-        while (iterator.hasNext()) {
-            FileMeta next = iterator.next();
+        final long start = System.currentTimeMillis();
+        final Set<String> wanted = new HashSet<>();
+        for (FileMeta next : all) {
+            final String folder = folderOf(next.getPath());
+            if (folder != null) {
+                wanted.add(folder);
+            }
+        }
+        final Map<String, Set<String>> folders = listFolders(wanted);
+        final List<FileMeta> kept = new ArrayList<>(all.size());
+        int asked = 0;
+        for (FileMeta next : all) {
             String path = next.getPath();
             if (path == null) {
-                iterator.remove();
                 continue;
             }
             // A book on added storage is named by a document uri, and no File can be asked
             // whether it is still there: asking would drop every one of them.
             if (isExteralSD(path)) {
+                kept.add(next);
                 continue;
             }
-            if (!new File(path).exists()) {
+            final String folder = folderOf(path);
+            final Set<String> names = folder == null ? null : folders.get(folder);
+            if (names != null && names.contains(path.substring(folder.length() + 1))) {
+                kept.add(next);
+                continue;
+            }
+            asked++;
+            if (new File(path).exists()) {
+                kept.add(next);
+            }
+        }
+        if (kept.size() != all.size()) {
+            all.clear();
+            all.addAll(kept);
+        }
+        LOG.d("removeNotFound", kept.size(), "of", folders.size(), "folders", "asked", asked,
+              System.currentTimeMillis() - start, "ms");
+    }
+
+    /** The folder a book's file is in, or null for a book with no folder or on added storage. */
+    private static String folderOf(String path) {
+        if (path == null || isExteralSD(path)) {
+            return null;
+        }
+        final int slash = path.lastIndexOf('/');
+        return slash > 0 && slash < path.length() - 1 ? path.substring(0, slash) : null;
+    }
+
+    /** Reads the folders, several at a time: each read waits on the storage, not the CPU. */
+    private static Map<String, Set<String>> listFolders(Set<String> wanted) {
+        final Map<String, Set<String>> folders = new java.util.concurrent.ConcurrentHashMap<>();
+        if (wanted.isEmpty()) {
+            return folders;
+        }
+        final java.util.concurrent.ConcurrentLinkedQueue<String> queue =
+                new java.util.concurrent.ConcurrentLinkedQueue<>(wanted);
+        final Runnable lane = () -> {
+            String folder;
+            while ((folder = queue.poll()) != null) {
+                final String[] list = new File(folder).list();
+                if (list != null) {
+                    folders.put(folder, new HashSet<>(Arrays.asList(list)));
+                }
+            }
+        };
+        final int lanes = Math.min(8, wanted.size());
+        final Thread[] threads = new Thread[lanes - 1];
+        for (int i = 0; i < threads.length; i++) {
+            threads[i] = new Thread(lane, "removeNotFound-" + i);
+            threads[i].start();
+        }
+        lane.run();
+        for (Thread thread : threads) {
+            try {
+                thread.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return folders;
+    }
+
+    /**
+     * Takes out the books on storage the app is not allowed to read. A library restored from a
+     * backup onto a fresh install, before the storage permission is granted, lists books whose
+     * files are still there - exists() says so - but cannot be opened. Books on added storage
+     * and in the app's own folders stay.
+     */
+    public static void removeUnreadable(List<FileMeta> all) {
+        Iterator<FileMeta> iterator = all.iterator();
+        while (iterator.hasNext()) {
+            String path = iterator.next().getPath();
+            if (path != null && !isExteralSD(path) && !new File(path).canRead()) {
                 iterator.remove();
             }
         }

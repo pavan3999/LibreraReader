@@ -35,8 +35,10 @@ import com.foobnix.model.AppState;
 import com.foobnix.pdf.info.wrapper.MagicHelper;
 import com.foobnix.pdf.search.activity.HorizontalViewActivity;
 import com.foobnix.sys.ImageExtractor;
+import com.foobnix.sys.LibreraAppGlideModule;
 import com.foobnix.ui2.MainTabs2;
 
+import org.ebookdroid.BookType;
 import org.ebookdroid.ui.viewer.VerticalViewActivity;
 
 import java.io.File;
@@ -115,12 +117,31 @@ public class IMG {
     public static void clearMemoryCache() {
         if (LibreraApp.context != null) {
             LOG.d("clearMemoryCache", "Bitmap-test-2 clearMemoryCache");
+            LibreraAppGlideModule.clearCache();
             Glide.get(LibreraApp.context)
                  .clearMemory();
         }
     }
 
+    /**
+     * {@link #clearMemoryCache()} until nothing is left: what Glide's memory cache lets go of
+     * reaches its bitmap pool on the next turn of the main thread, and would stay there, counted
+     * by Google Play while the app is in the background.
+     */
+    public static void releaseMemory() {
+        clearMemoryCache();
+        final Handler handler = new Handler(Looper.getMainLooper());
+        handler.post(() -> {
+            clearMemoryCache();
+            handler.post(IMG::clearMemoryCache);
+        });
+    }
+
     public static RequestManager with(Context a) {
+        if (a instanceof Activity && ((Activity) a).isDestroyed()) {
+            // A list laid out once more after its activity went: Glide throws for that one
+            return Glide.with(LibreraApp.context);
+        }
         if (a instanceof HorizontalViewActivity) {
             return Glide.with((HorizontalViewActivity) a);
         } else if (a instanceof VerticalViewActivity) {
@@ -291,15 +312,21 @@ public class IMG {
         // picker has its cover read that way (see ImageExtractor); it is told apart from the name
         // drawn for it while there was no such folder.
         if (AppState.get().isSafBookCovers && path != null && path.startsWith("/")
-                && !Android6.canWrite(LibreraApp.context) && !new File(path).canRead()
+                && !Android6.canWriteLately(LibreraApp.context) && !new File(path).canRead()
                 && ExtUtils.getSafUriForPath(LibreraApp.context, path) != null) {
             pdfUrl.setUnic(2);
+        } else if (path != null && path.startsWith("/") && !new File(path).exists()) {
+            // A synced book is listed before its file comes down. The name drawn for it meanwhile
+            // must not stay in the cache as this book's cover once the file is here.
+            pdfUrl.setUnic(3);
         }
         if(withHash) {
             pdfUrl.hash =
                     ("" + AppState.get().isBookCoverEffect + TintUtil.getColorInDayNighth() + AppState.get().sortByBrowse).hashCode() + MagicHelper.hash();
         }else{
-            pdfUrl.hash = 0;
+            // A PDF's cover is drawn by the engine that reads it, so a change of engine draws it
+            // again. PDF_ENGINE_MUPDF is 0, which keeps the covers already in the cache.
+            pdfUrl.hash = BookType.PDF.is(path) ? AppState.get().getPdfEngine() : 0;
         }
         return pdfUrl.toString();
     }

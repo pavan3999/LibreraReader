@@ -3,18 +3,18 @@ package com.foobnix.sys;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
-import android.content.DialogInterface.OnClickListener;
 import android.graphics.PointF;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.util.Pair;
+import android.view.Choreographer;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.View.OnKeyListener;
 import android.widget.EditText;
-import android.widget.Toast;
 
 import com.foobnix.android.utils.Dips;
 import com.foobnix.android.utils.LOG;
@@ -32,32 +32,28 @@ import com.foobnix.pdf.info.AnnotationsFinder;
 import com.foobnix.pdf.info.AnnotationsPainter;
 import com.foobnix.pdf.info.model.AnnotationType;
 import com.foobnix.pdf.info.model.OutlineLinkWrapper;
-import com.foobnix.pdf.info.view.MyProgressDialog;
-import com.foobnix.pdf.info.widget.PrefDialogs;
+import com.foobnix.pdf.info.view.DrawView;
+import com.foobnix.pdf.info.view.StrokeClip;
+import com.foobnix.pdf.info.view.StrokeDash;
 import com.foobnix.pdf.info.wrapper.DocumentController;
 import com.foobnix.pdf.search.activity.msg.MessagePageXY;
 
 import org.ebookdroid.common.settings.CoreSettings;
 import org.ebookdroid.common.settings.SettingsManager;
+import org.ebookdroid.core.AbstractViewController;
 import org.ebookdroid.core.Page;
 import org.ebookdroid.core.codec.Annotation;
 import org.ebookdroid.core.codec.CodecDocument;
 import org.ebookdroid.core.codec.CodecPage;
 import org.ebookdroid.core.codec.OutlineLink;
+import org.ebookdroid.ui.viewer.IView;
 import org.ebookdroid.core.codec.PageLink;
 import org.ebookdroid.droids.mupdf.codec.MuPdfLinks;
 import org.ebookdroid.droids.mupdf.codec.TextWord;
 import org.ebookdroid.ui.viewer.ViewerActivityController;
 import org.greenrobot.eventbus.EventBus;
 
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -68,8 +64,6 @@ public class VerticalModeController extends DocumentController {
 
     private static final double ZOOM_VALUE = 0.05;
     Handler handler;
-    Thread t = new Thread("@T AutoScroll");
-
     long begin = 0;
     float currentZoom, currentX, currentY, pageN;
     boolean isLocked;
@@ -190,6 +184,41 @@ public class VerticalModeController extends DocumentController {
     }
 
     @Override
+    public void redrawPage() {
+        ctr.getDocumentController().redrawView();
+    }
+
+    @Override
+    public int[] getSelectionPlace(final String text) {
+        final int first = ctr.getDocumentController().getFirstVisiblePage();
+        final int last = ctr.getDocumentController().getLastVisiblePage();
+        for (int i = first; i < last + 1; i++) {
+            final Page page = ctr.getDocumentModel().getPageByDocIndex(i);
+            if (page != null && page.selectedText != null && !page.selectedText.isEmpty()) {
+                return new int[]{i, AnnotationsFinder.occurrenceOf(page.texts, page.selectedText.get(0), text)};
+            }
+        }
+        return null;
+    }
+
+    @Override
+    protected void updateShownMark(final AppAnnotation annotation, final AppAnnotation replacement) {
+        if (ctr == null || ctr.getDocumentModel() == null) {
+            return;
+        }
+        final Page[] pages = ctr.getDocumentModel().getPages();
+        if (pages == null) {
+            return;
+        }
+        for (Page page : pages) {
+            if (page != null) {
+                page.marks = replaced(page.marks, annotation, replacement);
+            }
+        }
+        ctr.getDocumentController().toggleRenderingEffects();
+    }
+
+    @Override
     public void clearSelectedText() {
         EventBus.getDefault().post(new MessagePageXY(MessagePageXY.TYPE_HIDE));
         ctr.getDocumentController().clearSelectedText();
@@ -225,7 +254,7 @@ public class VerticalModeController extends DocumentController {
 
     @Override
     public void onNextPage(final boolean animate) {
-        int page = ctr.getDocumentModel().getCurrentDocPageIndex() + 1;
+        int page = pageInMiddle() + 1;
 
         // if (AppState.get().isLoopAutoplay) {
         LOG.d("onNextPage", page, getPageCount());
@@ -233,14 +262,12 @@ public class VerticalModeController extends DocumentController {
             page = 0;
         }
         //}
-        ctr.getDocumentController().goToPage(page, animate);
-
-
+        goToPageCentered(page, animate);
     }
 
     @Override
     public void onPrevPage(final boolean animate) {
-        int page = ctr.getDocumentModel().getCurrentDocPageIndex() - 1;
+        int page = pageInMiddle() - 1;
 
         // if (AppState.get().isLoopAutoplay) {
         LOG.d("onPrevPage", page, getPageCount());
@@ -249,7 +276,56 @@ public class VerticalModeController extends DocumentController {
         }
         //}
 
-        ctr.getDocumentController().goToPage(page, animate);
+        goToPageCentered(page, animate);
+    }
+
+    /**
+     * The page across the middle of the screen: a page put in the middle with the ends of the
+     * pages either side of it showing is the one read, not the one whose end shows at the top.
+     */
+    private int pageInMiddle() {
+        final int current = ctr.getDocumentModel().getCurrentDocPageIndex();
+        try {
+            final IView view = ctr.getDocumentController().getView();
+            final float middle = view.getScrollY() + view.getHeight() / 2f;
+            final float zoom = ctr.getZoomModel().getZoom();
+            for (int i = Math.max(0, current - 2); i <= Math.min(getPageCount() - 1, current + 2); i++) {
+                final Page page = ctr.getDocumentModel().getPageObject(i);
+                if (page != null) {
+                    final RectF bounds = page.getBounds(zoom);
+                    if (bounds.top <= middle && middle < bounds.bottom) {
+                        return i;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return current;
+    }
+
+    /**
+     * Turns to a page by putting it in the middle of the screen, the end of the page before and
+     * the start of the one after showing round it; a page taller than the screen is put with its
+     * top at the top, to be read down from there.
+     */
+    private void goToPageCentered(int index, boolean animate) {
+        final Page page = index < 0 || index >= getPageCount() ? null : ctr.getDocumentModel().getPageObject(index);
+        final IView view = ctr.getDocumentController().getView();
+        if (page == null || view == null || view.getHeight() == 0) {
+            ctr.getDocumentController().goToPage(index, animate);
+            return;
+        }
+        final RectF bounds = page.getBounds(ctr.getZoomModel().getZoom());
+        final int height = view.getHeight();
+        int y = bounds.height() < height ? Math.round(bounds.centerY() - height / 2f) : Math.round(bounds.top);
+        final Rect limits = ctr.getDocumentController().getScrollLimits();
+        y = Math.max(limits.top, Math.min(limits.bottom, y));
+        if (animate) {
+            view.startPageScroll(0, y - view.getScrollY());
+        } else {
+            view.scrollTo(view.getScrollX(), y);
+        }
     }
 
     @Override
@@ -258,55 +334,56 @@ public class VerticalModeController extends DocumentController {
         ctr.getDocumentController().goToPage(page, (float) 0.25, 0);
     }
 
+    /**
+     * Musician's scroll runs round: past the end it starts again at the first page, and back
+     * past the start it goes to the last. Whether it is at the end or the start is read from
+     * where the page stands before it moves - a short scroll is still on its way a moment
+     * later, which looked like standing still and sent it back to the start.
+     */
+    private boolean musicianWrapped(boolean forward) {
+        if (AppSP.get().readingMode != AppState.READING_MODE_MUSICIAN) {
+            return false;
+        }
+        final Rect limits = ctr.getDocumentController().getScrollLimits();
+        final int y = ctr.getDocumentController().getView().getScrollY();
+        if (forward && y >= limits.bottom - 1) {
+            ctr.getDocumentController().getView().stopScroller();
+            ctr.getDocumentController().goToPage(0);
+            return true;
+        }
+        if (!forward && y <= limits.top) {
+            ctr.getDocumentController().getView().stopScroller();
+            ctr.getDocumentController().goToPage(getPageCount() - 1);
+            return true;
+        }
+        return false;
+    }
+
     @Override
     public void onNextScreen(boolean animate) {
         int nextScreenScrollBy = AppState.get().nextScreenScrollBy;
         LOG.d("nextScreenScrollBy", nextScreenScrollBy, "animate", animate);
-
-
-        int before = ctr.getDocumentController().getView().getScrollY();
+        if (musicianWrapped(true)) {
+            return;
+        }
         if (animate) {
             ctr.getDocumentController().getView().startPageScroll(0, 1 * nextScreenScrollBy * getScrollValue() / 100);
         } else {
             ctr.getDocumentController().getView().scrollBy(0, 1 * nextScreenScrollBy * getScrollValue() / 100);
         }
-
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                int after = ctr.getDocumentController().getView().getScrollY();
-                if (AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN && before == after) {
-                    ctr.getDocumentController().getView().stopScroller();
-                    ctr.getDocumentController().goToPage(0);
-                }
-            }
-        }, 100);
-
-
     }
 
     @Override
     public void onPrevScreen(boolean animate) {
         int nextScreenScrollBy = AppState.get().nextScreenScrollBy;
-        int before = ctr.getDocumentController().getView().getScrollY();
-
+        if (musicianWrapped(false)) {
+            return;
+        }
         if (animate) {
             ctr.getDocumentController().getView().startPageScroll(0, -1 * nextScreenScrollBy * getScrollValue() / 100);
         } else {
             ctr.getDocumentController().getView().scrollBy(0, -1 * nextScreenScrollBy * getScrollValue() / 100);
         }
-
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                int after = ctr.getDocumentController().getView().getScrollY();
-                LOG.d(" before == after", before, after);
-                if (AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN && before == after) {
-                    ctr.getDocumentController().getView().stopScroller();
-                    ctr.getDocumentController().goToPage(getPageCount() - 1);
-                }
-            }
-        }, 100);
     }
 
     @Override
@@ -324,6 +401,111 @@ public class VerticalModeController extends DocumentController {
     }
 
     @Override
+    public Annotation selectAnnotationAt(float x, float y) {
+        if (!(ctr.getDocumentController() instanceof AbstractViewController)) {
+            return null;
+        }
+        final AbstractViewController avc = (AbstractViewController) ctr.getDocumentController();
+        selectedAnnotation = avc.drawingAt(x, y);
+        avc.selectAnnotation(selectedAnnotation);
+        return selectedAnnotation;
+    }
+
+    @Override
+    public List<Pair<Annotation, RectF>> annotationsIn(RectF screen) {
+        if (!(ctr.getDocumentController() instanceof AbstractViewController)) {
+            return new ArrayList<>();
+        }
+        return ((AbstractViewController) ctr.getDocumentController()).annotationsIn(screen);
+    }
+
+    @Override
+    public void deleteAnnotations(List<Annotation> annotations) {
+        for (Map.Entry<Integer, List<Integer>> entry : indexesByPage(annotations).entrySet()) {
+            final int index = entry.getKey() - 1;
+            ctr.getDecodeService().deleteAnnotations(index, entry.getValue(), new ResultResponse<List<Annotation>>() {
+
+                @Override
+                public boolean onResultRecive(List<Annotation> arg0) {
+                    ctr.getDocumentModel().getPageObject(index).annotations = arg0;
+                    ctr.getDocumentController().toggleRenderingEffects();
+                    return false;
+                }
+            });
+        }
+    }
+
+    @Override
+    public RectF selectedAnnotationOnScreen() {
+        if (selectedAnnotation == null || !(ctr.getDocumentController() instanceof AbstractViewController)) {
+            return null;
+        }
+        return ((AbstractViewController) ctr.getDocumentController()).annotationOnScreen(selectedAnnotation);
+    }
+
+    @Override
+    public void moveSelectedAnnotation(float dx, float dy) {
+        final Annotation annotation = selectedAnnotation;
+        clearAnnotationSelection();
+        if (annotation == null) {
+            return;
+        }
+        final Page page = ctr.getDocumentModel().getPageByDocIndex(annotation.getPage() - 1);
+        if (page == null) {
+            return;
+        }
+        // Screen pixels to the page's own units, through the part of the page on screen
+        final RectF bounds = page.getBounds(ctr.getZoomModel().getZoom());
+        float nx = dx / bounds.width();
+        float ny = dy / bounds.height();
+        final RectF crop = page.getCroppedBounds();
+        if (crop != null) {
+            nx *= crop.width();
+            ny *= crop.height();
+        }
+        final int index = annotation.getPage() - 1;
+        ctr.getDecodeService().moveAnnotation(annotation.getPageHandler(), index, annotation.getIndex(),
+                nx * page.cpi.width, ny * page.cpi.height, new ResultResponse<List<Annotation>>() {
+
+                    @Override
+                    public boolean onResultRecive(List<Annotation> annotations) {
+                        ctr.getDocumentModel().getPageObject(index).annotations = annotations;
+                        ctr.getDocumentController().toggleRenderingEffects();
+                        return false;
+                    }
+                });
+        saveAnnotationsToFile();
+    }
+
+    @Override
+    public void styleSelectedAnnotation(Integer color, float width) {
+        final Annotation annotation = selectedAnnotation;
+        if (annotation == null) {
+            return;
+        }
+        final int index = annotation.getPage() - 1;
+        ctr.getDecodeService().styleAnnotation(annotation.getPageHandler(), index, annotation.getIndex(),
+                color == null ? null : Colors.toMupdfColor(color), width, new ResultResponse<List<Annotation>>() {
+
+                    @Override
+                    public boolean onResultRecive(List<Annotation> annotations) {
+                        ctr.getDocumentModel().getPageObject(index).annotations = annotations;
+                        ctr.getDocumentController().toggleRenderingEffects();
+                        return false;
+                    }
+                });
+        saveAnnotationsToFile();
+    }
+
+    @Override
+    public void clearAnnotationSelection() {
+        super.clearAnnotationSelection();
+        if (ctr.getDocumentController() instanceof AbstractViewController) {
+            ((AbstractViewController) ctr.getDocumentController()).selectAnnotation(null);
+        }
+    }
+
+    @Override
     public boolean isCropCurrentBook() {
         AppBook bookSettings = SettingsManager.getBookSettings();
         if (bookSettings == null) {
@@ -333,59 +515,92 @@ public class VerticalModeController extends DocumentController {
     }
 
     @Override
+    public float pageUnitOnScreen(float x, float y) {
+        try {
+            final float zoom = ctr.getZoomModel().getZoom();
+            final int scrollX = ctr.getDocumentController().getView().getScrollX();
+            final int scrollY = ctr.getDocumentController().getView().getScrollY();
+            final int first = ctr.getDocumentController().getFirstVisiblePage();
+            final int last = ctr.getDocumentController().getLastVisiblePage() + 1;
+            float scale = 0;
+            for (Page page : ctr.getDocumentModel().getPages(first, last)) {
+                final RectF onScreen = new RectF(page.getBounds(zoom));
+                onScreen.offset(-scrollX, -scrollY);
+                // What of the page is shown: all of it, or what cropping white space leaves
+                final RectF crop = page.getCroppedBounds();
+                final float shown = (crop != null ? crop.width() : 1) * page.cpi.width;
+                if (shown <= 0) {
+                    continue;
+                }
+                // The page under the finger, else the first one on screen
+                if (scale == 0 || onScreen.contains(x, y)) {
+                    scale = onScreen.width() / shown;
+                }
+                if (onScreen.contains(x, y)) {
+                    break;
+                }
+            }
+            return scale;
+        } catch (Exception e) {
+            LOG.e(e);
+            return 0;
+        }
+    }
+
+    @Override
     public void saveChanges(final List<PointF> points, final int color) {
         final float zoom = ctr.getZoomModel().getZoom();
         int scrollX = ctr.getDocumentController().getView().getScrollX();
         int scrollY = ctr.getDocumentController().getView().getScrollY();
 
-        final Map<Integer, List<PointF>> result = new HashMap<Integer, List<PointF>>();
+        final Map<Integer, List<List<PointF>>> result = new HashMap<Integer, List<List<PointF>>>();
 
         final int first = ctr.getDocumentController().getFirstVisiblePage();
         final int last = ctr.getDocumentController().getLastVisiblePage() + 1;
         LOG.d("first", first, "last", last);
 
-        for (PointF p : points) {
-            RectF tapRect = new RectF(p.x, p.y, p.x, p.y);
-            tapRect.offset(scrollX, scrollY);
+        // The stroke cut to each page it goes over: a figure drawn across two pages is the part
+        // of it on each, not the points that happen to land on one
+        Iterable<Page> pages = ctr.getDocumentModel().getPages(first, last);
+        for (Page page : pages) {
+            RectF pbounds = page.getBounds(zoom);
+            RectF onScreen = new RectF(pbounds);
+            onScreen.offset(-scrollX, -scrollY);
 
-            Iterable<Page> pages = ctr.getDocumentModel().getPages(first, last);
-            for (Page page : pages) {
-                RectF pbounds = page.getBounds(zoom);
-
-                if (RectF.intersects(pbounds, tapRect)) {
-                    int pNumber = page.index.docIndex;
-                    List<PointF> list = result.get(pNumber);
-                    if (list == null) {
-                        list = new ArrayList<PointF>();
-                    }
-
-                    // Position of the touch within the on-screen page box (0..1).
-                    float normX = (p.x + scrollX - pbounds.left) / pbounds.width();
-                    float normY = (p.y + scrollY - pbounds.top) / pbounds.height();
-
-                    // When "Crop White Space" is enabled the on-screen page shows
-                    // only the cropped sub-region of the full page, so remap the
-                    // normalized point back into the full page before converting
-                    // to PDF coordinates. Annotations are always stored in full
-                    // page coordinates so they render correctly cropped or not.
-                    RectF crop = page.getCroppedBounds();
+            List<List<PointF>> pieces = StrokeClip.clip(points, onScreen);
+            if (pieces.isEmpty()) {
+                continue;
+            }
+            // When "Crop White Space" is enabled the on-screen page shows only the cropped
+            // sub-region of the full page, so remap the normalized point back into the full
+            // page before converting to PDF coordinates. Annotations are always stored in full
+            // page coordinates so they render correctly cropped or not.
+            RectF crop = page.getCroppedBounds();
+            for (List<PointF> piece : pieces) {
+                for (PointF p : piece) {
+                    // Position of the point within the on-screen page box (0..1).
+                    float normX = (p.x - onScreen.left) / onScreen.width();
+                    float normY = (p.y - onScreen.top) / onScreen.height();
                     if (crop != null) {
                         normX = crop.left + normX * crop.width();
                         normY = crop.top + normY * crop.height();
                     }
-
                     p.x = normX * page.cpi.width;
                     p.y = normY * page.cpi.height;
-
-                    list.add(p);
-                    result.put(pNumber, list);
                 }
             }
-
+            result.put(page.index.docIndex, pieces);
         }
 
         float width = AppState.get().editLineWidth * 3;
         float alpha = AppState.get().editAlphaColor;
+        // Dotted: the dashes as lines of their own, in page units, as wide as the line is kept
+        if (AppState.get().editLineDashed) {
+            final boolean corners = AppState.get().editShape != DrawView.SHAPE_FREE;
+            for (Map.Entry<Integer, List<List<PointF>>> entry : result.entrySet()) {
+                entry.setValue(StrokeDash.dashAll(entry.getValue(), width, corners));
+            }
+        }
 
         ctr.getDecodeService().addAnnotation(result, color, width, alpha, new ResultResponse<Pair<Integer, List<Annotation>>>() {
 
@@ -532,87 +747,82 @@ public class VerticalModeController extends DocumentController {
         }
     }
 
+    /** Whether the frame-by-frame scrolling below is running. */
+    private boolean autoScrolling;
+
+    /**
+     * Scrolls the book on, a frame at a time, while auto scroll is on. It used to sleep on a
+     * thread and move one pixel at a time on its own clock, which fell out of step with the
+     * screen's frames: some moved none and some two, and the page juddered. Each frame now
+     * moves as far as the time since the last one asks for, the part of a pixel left over
+     * carried to the next, so the music runs evenly at 60 and 120 Hz alike.
+     */
     @Override
     public void onAutoScroll() {
-        if (t.isAlive()) {
+        if (autoScrolling) {
             return;
         }
+        autoScrolling = true;
         begin = System.currentTimeMillis();
-        t = new Thread(new Runnable() {
+        Choreographer.getInstance().postFrameCallback(new Choreographer.FrameCallback() {
+            private long last;
+            private long start;
+            private long holdUntil;
+            private float carry;
 
             @Override
-            public void run() {
-                while (AppState.get().isAutoScroll) {
-                    boolean repeat = false;
-
-                    long l = System.currentTimeMillis() - begin;
-                    if (!AppState.get().isLoopAutoplay && l > TimeUnit.HOURS.toMillis(1)) {
-                        break;
-                    }
-
-                    if (AppState.get().isLoopAutoplay && ctr.getDocumentController().getScrollLimits().bottom == ctr.getDocumentController().getView().getScrollY()) {
-                        repeat = true;
-                        try {
-                            Thread.sleep(3000);
-                            LOG.d("Sleep 3000");
-                        } catch (InterruptedException e) {
-                            e.printStackTrace();
-                        }
-                    }
-                    auto();
-
-                    if (repeat) {
-                        try {
-                            Thread.sleep(3000);
-                            LOG.d("Sleep 3000");
-                        } catch (InterruptedException e) {
-                            e.printStackTrace();
-                        }
-                    }
-
-                    try {
-                        float x = AppState.get().autoScrollSpeed;
-
-                        if (x <= 50) {
-                            x = x * 2;
+            public void doFrame(long now) {
+                if (!AppState.get().isAutoScroll || activity.isFinishing()) {
+                    autoScrolling = false;
+                    return;
+                }
+                if (!AppState.get().isLoopAutoplay && System.currentTimeMillis() - begin > TimeUnit.HOURS.toMillis(1)) {
+                    // Left on for an hour, it is taken to be forgotten
+                    autoScrolling = false;
+                    return;
+                }
+                if (last != 0 && now >= holdUntil) {
+                    // A frame missed is not made up in one leap
+                    final float seconds = Math.min((now - last) / 1e9f, 0.1f);
+                    // Setting off, it eases in rather than jerking the page along
+                    final float easeIn = Math.min(1f, (now - start) / 400e6f);
+                    carry += autoScrollPixelsPerSecond() * easeIn * seconds;
+                    final int step = (int) carry;
+                    carry -= step;
+                    if (step > 0) {
+                        final IView view = ctr.getDocumentController().getView();
+                        if (AppState.get().isLoopAutoplay
+                                && ctr.getDocumentController().getScrollLimits().bottom == view.getScrollY()) {
+                            // At the end it waits, starts over from the top, and waits again
+                            onScrollY(0);
+                            holdUntil = now + TimeUnit.SECONDS.toNanos(3);
+                            start = holdUntil;
                         } else {
-                            final int x1 = 51;
-                            final int y1 = 101;
-
-                            final int x2 = 149;
-                            final int y2 = 149;
-                            // x = (x - y1) * (x2 - x1) / (y2 - y1) + x1;
-                            x = (x - x1) * (y2 - y1) / (x2 - x1) + y1;
-
+                            view.scrollBy(0, step);
                         }
-                        LOG.d("TEST", "Speed after" + x);
-
-                        Thread.sleep(Math.max(AppState.MAX_SPEED - (int) x + 5, 5));
-                    } catch (final InterruptedException e) {
-                        e.printStackTrace();
                     }
+                } else if (last == 0) {
+                    start = now;
                 }
-
-            }
-        }, "@T AutoScroll 2");
-        t.setPriority(Thread.NORM_PRIORITY);
-        t.start();
-    }
-
-    public void auto() {
-        activity.runOnUiThread(new Runnable() {
-
-            @Override
-            public void run() {
-
-                if (AppState.get().isLoopAutoplay && ctr.getDocumentController().getScrollLimits().bottom == ctr.getDocumentController().getView().getScrollY()) {
-                    LOG.d("onScrollY 01");
-                    onScrollY(0);
-                } else {
-                    ctr.getDocumentController().getView().scrollBy(0, 1);
-                }
+                last = now;
+                Choreographer.getInstance().postFrameCallback(this);
             }
         });
+    }
+
+    /**
+     * The speed set on the slider, in pixels a second: what the one-pixel steps and the pauses
+     * between them came to before, so a speed the user chose stays the speed it was.
+     */
+    private static float autoScrollPixelsPerSecond() {
+        float x = AppState.get().autoScrollSpeed;
+        if (x <= 50) {
+            x = x * 2;
+        } else {
+            x = (x - 51) * (149 - 101) / (149 - 51) + 101;
+        }
+        final float pause = Math.max(AppState.MAX_SPEED - x + 5, 5);
+        return 1000f / pause;
     }
 
     @Override
@@ -684,11 +894,21 @@ public class VerticalModeController extends DocumentController {
 
         //ctr.getDocumentController().goToPage(curentPage, 0, 0);
         ctr.getDocumentController().goToPageAndCenter(curentPage);
-        //ctr.getDocumentController().goToPageAndCenter(curentPage);
 
-
-        //ctr.getDocumentController().toggleRenderingEffects();
+        // The zoom and the jump each lay out what is on screen, and the pages that come into view
+        // between them - the end of the page above - were left undrawn: once both have settled,
+        // every page on screen is drawn again
+        handler.removeCallbacks(redrawAfterAlign);
+        handler.postDelayed(redrawAfterAlign, 300);
     }
+
+    private final Runnable redrawAfterAlign = () -> {
+        try {
+            ctr.getDocumentController().toggleRenderingEffects();
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+    };
 
     @Override
     public void centerHorizontal() {
@@ -716,29 +936,17 @@ public class VerticalModeController extends DocumentController {
 
     }
 
+    /**
+     * The zoom the buttons and keys set, drawn sharp once they stop being pressed. It waited 2
+     * seconds after each press, the page blurred all that time, and every press drew it again.
+     */
     public void commit() {
-        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-
-            @Override
-            public void run() {
-                ctr.getZoomModel().commit();
-            }
-        }, 2000);
+        zoomHandler.removeCallbacks(commitZoom);
+        zoomHandler.postDelayed(commitZoom, 400);
     }
 
-    public void copy(File src, File dst) throws IOException {
-        InputStream in = new FileInputStream(src);
-        OutputStream out = new FileOutputStream(dst);
-
-        // Transfer bytes from in to out
-        byte[] buf = new byte[1024];
-        int len;
-        while ((len = in.read(buf)) > 0) {
-            out.write(buf, 0, len);
-        }
-        in.close();
-        out.close();
-    }
+    private final Handler zoomHandler = new Handler(Looper.getMainLooper());
+    private final Runnable commitZoom = () -> ctr.getZoomModel().commit();
 
     @Override
     public void saveAnnotationsToFile() {
@@ -755,6 +963,11 @@ public class VerticalModeController extends DocumentController {
     }
 
     @Override
+    public void saveAnnotations(final String path, final Runnable done) {
+        ctr.getDecodeService().saveAnnotations(path, done);
+    }
+
+    @Override
     public void onCloseActivityFinal(Runnable run) {
         stopTimer();
         ctr.closeActivityFinal(run);
@@ -767,92 +980,8 @@ public class VerticalModeController extends DocumentController {
         if (ctr == null || ctr.getDecodeService() == null) {
             return;
         }
-        final StringBuilder path = new StringBuilder(getCurrentBook().getAbsolutePath());
-
-
         if (ctr.getDecodeService().hasAnnotationChanges()) {
-            if (AppState.get().isSaveAnnotatationsAutomatically) {
-                final MyProgressDialog progress = MyProgressDialog.show(getActivity(), getActivity().getString(R.string.saving_));
-                progress.setCancelable(false);
-                progress.show();
-                ctr.getDecodeService().saveAnnotations(path.toString(), new Runnable() {
-
-                    @Override
-                    public void run() {
-                        LOG.d("saveAnnotations return 1");
-                        progress.dismiss();
-                        LOG.d("saveAnnotations return 2");
-                        ctr.closeActivity(null);
-                    }
-                });
-            } else {
-
-                final AlertDialog.Builder builder = new AlertDialog.Builder(getActivity());
-                builder.setTitle(R.string.save_changes);
-
-                builder.setMessage(getCurrentBook().getAbsolutePath());
-                builder.setPositiveButton(R.string.yes, new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int id) {
-                        if (!path.toString().equals(getCurrentBook().getAbsolutePath())) {
-                            LOG.d("Save TO new file", path.toString());
-                            File newBook = new File(path.toString());
-                            newBook.delete();
-                            try {
-                                copy(getCurrentBook(), newBook);
-
-                            } catch (IOException e) {
-                                Toast.makeText(activity, e.getMessage(), Toast.LENGTH_SHORT).show();
-                            }
-
-                        }
-                        final MyProgressDialog progress = MyProgressDialog.show(getActivity(), getActivity().getString(R.string.saving_));
-                        progress.setCancelable(false);
-                        progress.show();
-                        ctr.getDecodeService().saveAnnotations(path.toString(), new Runnable() {
-
-                            @Override
-                            public void run() {
-                                LOG.d("saveAnnotations return 1");
-                                progress.dismiss();
-                                LOG.d("saveAnnotations return 2");
-                                ctr.closeActivity(null);
-                            }
-                        });
-                    }
-
-                    ;
-                });
-                builder.setNegativeButton(R.string.no, new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int id) {
-                        dialog.dismiss();
-                        ctr.closeActivity(null);
-                    }
-                });
-                builder.setNeutralButton(R.string.rename, new OnClickListener() {
-
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        PrefDialogs.selectFileDialog(activity, Arrays.asList(".pdf"), getCurrentBook(), new ResultResponse<String>() {
-
-                            @Override
-                            public boolean onResultRecive(String result) {
-
-                                path.setLength(0);
-                                path.append(result);
-
-                                builder.setMessage(result);
-                                builder.show();
-                                return false;
-                            }
-                        });
-
-                    }
-                });
-                builder.show();
-            }
-
+            saveAnnotationsAndClose(this::saveAnnotations, () -> ctr.closeActivity(null));
         } else {
             ctr.closeActivity(null);
         }
@@ -982,7 +1111,7 @@ public class VerticalModeController extends DocumentController {
 
 
         final ArrayList<OutlineLinkWrapper> cached =
-                (ArrayList<OutlineLinkWrapper>) CacheZipUtils.loadJavaCache(getCurrentBook());
+                (ArrayList<OutlineLinkWrapper>) CacheZipUtils.loadJavaCache(getCurrentBook(), getPageCount());
         // An empty list is what a read that failed left behind, not the book's contents, so it
         // is read again rather than kept
         if (cached != null && !cached.isEmpty()) {
@@ -1024,8 +1153,9 @@ public class VerticalModeController extends DocumentController {
                         LOG.e(e);
                     }
                 }
+                com.foobnix.pdf.info.OutlineHelper.placeSectionsInFile(ctr.getDocumentModel().decodeService.getCodecDocument(), result);
                 if (!result.isEmpty()) {
-                    CacheZipUtils.savaJavaCache(result, getCurrentBook());
+                    CacheZipUtils.savaJavaCache(result, getCurrentBook(), getPageCount());
                 }
                 outline = result;
                 resultWrapper.onResultRecive(outline);

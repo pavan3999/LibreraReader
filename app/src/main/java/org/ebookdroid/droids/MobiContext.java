@@ -1,6 +1,7 @@
 package org.ebookdroid.droids;
 
 import com.foobnix.android.utils.LOG;
+import com.foobnix.hypen.HypenUtils;
 import com.foobnix.ext.CacheZipUtils;
 import com.foobnix.ext.EpubExtractor;
 import com.foobnix.ext.FooterNote;
@@ -28,9 +29,16 @@ public class MobiContext extends PdfContext {
 
     @Override
     public File getCacheFileName(String fileName) {
-        originalHashCode = (fileName + BookCSS.get().isAutoHypens + AppSP.get().hypenLang + BookCSS.get().isEnableBBCode).hashCode();
+        originalHashCode = (fileName + BookCSS.get().isAutoHypens + AppSP.get().hypenLang + HypenUtils.PATTERNS_VERSION + BookCSS.get().isEnableBBCode).hashCode();
         cacheFile = new File(CacheZipUtils.CACHE_BOOK_DIR, originalHashCode + "" + originalHashCode + ".epub");
         return cacheFile;
+    }
+
+    /**
+     * Writes the book as {@code outName}.epub in {@code outDir}.
+     */
+    protected FooterNote convert(String fileName, String outDir, String outName) throws Exception {
+        return MobiExtract.extract(fileName, outDir, outName);
     }
 
     @Override
@@ -44,9 +52,11 @@ public class MobiContext extends PdfContext {
 
         } else {
             try {
-                int outName = BookCSS.get().isAutoHypens ? "temp".hashCode() : originalHashCode;
+                // Without hyphens the converted book is the cached one, so it gets the cache file's
+                // name: under any other the next open neither finds it nor keeps it
+                String outName = BookCSS.get().isAutoHypens ? "temp".hashCode() + "" : originalHashCode + "" + originalHashCode;
 
-                FooterNote extract = MobiExtract.extract(fileName, CacheZipUtils.CACHE_BOOK_DIR.getPath(), outName + "");
+                FooterNote extract = convert(fileName, CacheZipUtils.CACHE_BOOK_DIR.getPath(), outName);
                 fileNameEpub = extract.path;
                 LOG.d("Context", "MobiContext outName", outName, extract.path);
                 if (BookCSS.get().isAutoHypens) {
@@ -59,6 +69,13 @@ public class MobiContext extends PdfContext {
             } catch (Exception e) {
                 LOG.e(e);
             }
+        }
+
+        // A book the conversion gave nothing for cannot be opened; its null path reached MuPDF's
+        // native open and killed the app (a .chm in the self-test)
+        if (fileNameEpub == null || !new File(fileNameEpub).isFile()) {
+            LOG.d("Context", "MobiContext nothing converted", fileName, fileNameEpub);
+            return null;
         }
 
         final AbstractCodecDocument muPdfDocument = openReflowable(fileNameEpub, password);

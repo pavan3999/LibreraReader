@@ -72,21 +72,22 @@ public class CheckDeletedBooksWorker extends MessageWorker {
         }
 
         List<FileMeta> localMeta = new LinkedList<FileMeta>();
-        if (JsonDB.isEmpty(BookCSS.get().searchPathsJson)) {
+        if (AppProfile.libraryFolders().isEmpty()) {
             sendFinishMessage();
             return true;
         }
         if (isStopped()) {
             return false;
         }
-        for (final String path : JsonDB.get(BookCSS.get().searchPathsJson)) {
+        for (final String path : AppProfile.libraryFolders()) {
             if (path == null || path.trim()
                                     .length() == 0) {
                 continue;
             }
             if (ExtUtils.isExteralSD(path)) {
                 LOG.d("Worker", "Search in storage " + path);
-                SearchCore.searchSaf(localMeta, getApplicationContext(), path, ExtUtils.seachExts);
+                // Only adds what it finds, so a folder it could not list in full loses nothing here
+                SearchCore.searchSaf(localMeta, getApplicationContext(), path, ExtUtils.seachExts, this::isStopped);
                 continue;
             }
             final File root = new File(path);

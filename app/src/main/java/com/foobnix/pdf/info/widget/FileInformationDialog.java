@@ -32,7 +32,9 @@ import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.android.utils.Views;
 import com.foobnix.dao2.FileMeta;
 import com.foobnix.drive.GFile;
+import com.foobnix.ext.PageEstimate;
 import com.foobnix.model.AppBookmark;
+import com.foobnix.pdf.info.AppsConfig;
 import com.foobnix.model.AppData;
 import com.foobnix.model.AppState;
 import com.foobnix.pdf.info.ADS;
@@ -58,6 +60,7 @@ import com.foobnix.ui2.adapter.DefaultListeners;
 import com.foobnix.ui2.adapter.FileMetaAdapter;
 
 import org.ebookdroid.BookType;
+import org.ebookdroid.common.settings.books.SharedBooks;
 import org.ebookdroid.core.codec.CodecDocument;
 import org.ebookdroid.droids.mupdf.codec.MuPdfDocument;
 import org.ebookdroid.droids.mupdf.codec.PdfContext;
@@ -73,11 +76,21 @@ import java.util.Calendar;
 import java.util.Collections;
 import java.util.List;
 
-import at.stefl.svm.object.action.LineAction;
 
 public class FileInformationDialog {
 
     static AlertDialog infoDialog;
+
+    /** Closes the sheet. Its window may have gone with its activity already, and then dismiss() throws. */
+    private static void closeInfoDialog() {
+        try {
+            if (infoDialog != null) {
+                infoDialog.dismiss();
+            }
+        } catch (IllegalArgumentException e) {
+            LOG.e(e);
+        }
+    }
 
     public static void showKeys(LinearLayout sample, String line, SEARCH_IN mode) {
 
@@ -102,7 +115,7 @@ public class FileInformationDialog {
             t.setOnClickListener(v -> {
                 EventBus.getDefault()
                         .post(new SearchMetaMsg(mode, it));
-                infoDialog.dismiss();
+                closeInfoDialog();
 
             });
 
@@ -239,7 +252,7 @@ public class FileInformationDialog {
             EventBus.getDefault()
                     .post(new SearchMetaMsg(SEARCH_IN.YEAR, year.getText()
                                                                 .toString()));
-            infoDialog.dismiss();
+            closeInfoDialog();
         });
 
         TextView pathView = (TextView) dialog.findViewById(R.id.path);
@@ -257,17 +270,30 @@ public class FileInformationDialog {
             EventBus.getDefault()
                     .post(new SearchMetaMsg(SEARCH_IN.PUBLISHER, publisher.getText()
                                                                           .toString()));
-            infoDialog.dismiss();
+            closeInfoDialog();
         });
 
         ((TextView) dialog.findViewById(R.id.isbn)).setText(showKeys(fileMeta.getIsbn()));
 
-        if (fileMeta.getPages() != null && fileMeta.getPages() != 0) {
-            ((TextView) dialog.findViewById(R.id.size)).setText(
-                    fileMeta.getSizeTxt() + " (" + fileMeta.getPages() + ")");
-        } else {
-            ((TextView) dialog.findViewById(R.id.size)).setText(fileMeta.getSizeTxt());
-        }
+        ((TextView) dialog.findViewById(R.id.size)).setText(fileMeta.getSizeTxt());
+
+        // A reflowable book has no pages of its own: until it is read, what it shows is the
+        // standard pages its text would fill, so it is marked as near rather than exact
+        final View rowPages = dialog.findViewById(R.id.rowPages);
+        final TextView pagesView = dialog.findViewById(R.id.pages);
+        final boolean estimated = PageEstimate.isEstimated(fileMeta.getPath(), fileMeta.getChild());
+        rowPages.setVisibility(View.GONE);
+        AppsConfig.executorService.execute(() -> {
+            final int read = estimated ? SharedBooks.load(fileMeta.getPath()).pc : 0;
+            final int pages = read > 0 ? read : FileMetaCore.pagesOf(fileMeta);
+            final String near = estimated && read <= 0 ? "≈" : "";
+            if (pages > 0) {
+                pagesView.post(() -> {
+                    pagesView.setText(near + pages);
+                    rowPages.setVisibility(View.VISIBLE);
+                });
+            }
+        });
 
         ((TextView) dialog.findViewById(R.id.mimeType)).setText("" + ExtUtils.getMimeType(file));
 
@@ -304,8 +330,12 @@ public class FileInformationDialog {
         });
 
         final TextView infoView = (TextView) dialog.findViewById(R.id.metaInfo);
-        String bookOverview = FileMetaCore.getBookOverview(file.getPath());
-        infoView.setText(TxtUtils.nullToEmpty(bookOverview));
+        // Opens the book itself, a PDF by the engine that may be drawing another: not on the main
+        // thread, or the sheet froze the app before it showed (ANR, 10.2.51)
+        new Thread(() -> {
+            final String bookOverview = TxtUtils.nullToEmpty(FileMetaCore.getBookOverview(file.getPath()));
+            Views.handler.post(() -> infoView.setText(bookOverview));
+        }, "@T BookOverview").start();
 
         // The annotation is read in full, at the end of the sheet, rather than cut to a few
         // lines behind a More: it is what the book is about.
@@ -410,6 +440,18 @@ public class FileInformationDialog {
             }
         });
 
+        final ImageView homeScreenIcon = (ImageView) dialog.findViewById(R.id.homeScreenIcon);
+        TintUtil.setTintImageNoAlpha(homeScreenIcon, TintUtil.getColorInDayNighth());
+        final OnClickListener onAddWidget = v -> {
+            if (!BookCoverWidget.pin(a, file)) {
+                BookShortcut.pin(a, file, fileMeta.getTitle());
+            }
+        };
+        homeScreenIcon.setOnClickListener(onAddWidget);
+        TextView addWidget = (TextView) dialog.findViewById(R.id.addWidget);
+        TxtUtils.underlineTextView(addWidget).setOnClickListener(onAddWidget);
+        TintUtil.asLinkButton(addWidget, 0);
+
         View metaTags = dialog.findViewById(R.id.metaTags);
         TextView metaTagsInfo = (TextView) dialog.findViewById(R.id.metaTagsInfo);
         metaTags.setVisibility(View.GONE);
@@ -478,7 +520,7 @@ public class FileInformationDialog {
 
                     @Override public void onClick(View v) {
                         if (infoDialog != null) {
-                            infoDialog.dismiss();
+                            closeInfoDialog();
                             infoDialog = null;
                         }
                         ExtUtils.openWith(a, file);
@@ -491,7 +533,7 @@ public class FileInformationDialog {
 
                     @Override public void onClick(View v) {
                         if (infoDialog != null) {
-                            infoDialog.dismiss();
+                            closeInfoDialog();
                             infoDialog = null;
                         }
                         ExtUtils.sendFileTo(a, file);
@@ -507,7 +549,7 @@ public class FileInformationDialog {
 
             @Override public void onClick(View v) {
                 if (infoDialog != null) {
-                    infoDialog.dismiss();
+                    closeInfoDialog();
                     infoDialog = null;
                 }
 
@@ -518,7 +560,7 @@ public class FileInformationDialog {
         TextView onUpdateMeta = TxtUtils.underlineTextView(dialog.findViewById(R.id.onUpdateMeta));
         onUpdateMeta.setOnClickListener(v -> {
             update(fileMeta);
-            infoDialog.dismiss();
+            closeInfoDialog();
         });
 
         View openFile = dialog.findViewById(R.id.openFile);
@@ -526,7 +568,7 @@ public class FileInformationDialog {
         // View.VISIBLE);
         openFile.setOnClickListener(v -> {
             if (infoDialog != null) {
-                infoDialog.dismiss();
+                closeInfoDialog();
                 infoDialog = null;
             }
             ExtUtils.showDocumentWithoutDialog2(a, file);
@@ -536,7 +578,9 @@ public class FileInformationDialog {
         final ImageView coverImage = (ImageView) dialog.findViewById(R.id.image);
         TintUtil.roundCover(coverImage);
 
-        IMG.getCoverPageWithEffect(a, file.getPath(), null)
+        // Not the library's own Glide, which gives its covers back when it goes out of sight, and
+        // would leave this one empty on coming back with the dialog still open
+        IMG.getCoverPageWithEffect(LibreraApp.context, file.getPath(), null)
            .into(coverImage);
 
         coverImage.setOnClickListener(new OnClickListener() {
@@ -582,9 +626,7 @@ public class FileInformationDialog {
         TintUtil.setTintImageNoAlpha(closeInfo, TintUtil.getColorInDayNighth());
         TintUtil.setRingColor(closeInfo, TintUtil.getColorInDayNighth());
         closeInfo.setOnClickListener(v -> {
-            if (infoDialog != null) {
-                infoDialog.dismiss();
-            }
+            closeInfoDialog();
         });
 
         TextView editTitle = (TextView) dialog.findViewById(R.id.editTitle);
@@ -742,8 +784,9 @@ public class FileInformationDialog {
 
             }
         });
-        IMG.getCoverPageWithEffect(LibreraApp.context, path, null)
-           .into(imageView);
+        // A picture on the web (a catalog's cover): loaded as it is, through the catalog's own
+        // client and its login. The cover maker takes it for a book file and drew its own.
+        IMG.with(a).load(path).into(imageView);
 
         RelativeLayout.LayoutParams params = new RelativeLayout.LayoutParams(
                 (int) (Dips.screenWidth() * 0.9), RelativeLayout.LayoutParams.WRAP_CONTENT);

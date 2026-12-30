@@ -3,11 +3,16 @@
  */
 package com.foobnix.pdf.info.wrapper;
 
+import org.ebookdroid.common.settings.books.SharedBooks;
+import org.ebookdroid.common.settings.SettingsManager;
+import androidx.appcompat.widget.TooltipCompat;
+import androidx.core.content.ContextCompat;
 import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.DialogInterface.OnClickListener;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.PorterDuff;
 import android.os.Build;
@@ -47,14 +52,21 @@ import com.foobnix.pdf.info.DictsHelper;
 import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.pdf.info.OutlineHelper;
 import com.foobnix.pdf.info.OutlineHelper.Info;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.graphics.PorterDuffColorFilter;
 import com.foobnix.pdf.info.R;
 import com.foobnix.pdf.info.TintUtil;
 import com.foobnix.pdf.info.UiSystemUtils;
 import com.foobnix.pdf.info.model.OutlineLinkWrapper;
+import com.foobnix.pdf.search.view.SpeedBgView;
+import com.foobnix.pdf.info.view.SeekLine;
 import com.foobnix.pdf.info.view.AlertDialogs;
 import com.foobnix.pdf.info.view.AnchorHelper;
+import com.foobnix.pdf.info.view.LandscapeSplit;
 import com.foobnix.pdf.info.view.BookmarkPanel;
 import com.foobnix.pdf.info.view.BrightnessHelper;
 import com.foobnix.pdf.info.view.CustomSeek;
@@ -64,7 +76,9 @@ import com.foobnix.pdf.info.view.DragingDialogs;
 import com.foobnix.pdf.info.view.DrawView;
 import com.foobnix.pdf.info.view.HorizontallSeekTouchEventListener;
 import com.foobnix.pdf.info.view.HypenPanelHelper;
+import com.foobnix.pdf.info.view.TempBookPanelHelper;
 import com.foobnix.pdf.info.view.MyPopupMenu;
+import com.foobnix.pdf.search.menu.MenuBuilderM;
 import com.foobnix.pdf.info.view.ProgressDraw;
 import com.foobnix.pdf.info.view.UnderlineImageView;
 import com.foobnix.pdf.info.widget.DraggbleTouchListener;
@@ -72,6 +86,8 @@ import com.foobnix.pdf.info.widget.ShareDialog;
 import com.foobnix.pdf.search.activity.ViewBinder;
 import com.foobnix.pdf.search.activity.msg.MessagePageXY;
 import com.foobnix.pdf.search.activity.msg.MessegeBrightness;
+import com.foobnix.pdf.search.activity.msg.InvalidateMessage;
+import com.foobnix.pdf.search.activity.msg.MessageEditMark;
 import com.foobnix.pdf.search.activity.msg.NotifyAllFragments;
 import com.foobnix.pdf.search.view.CloseAppDialog;
 import com.foobnix.sys.TempHolder;
@@ -202,40 +218,89 @@ public class DocumentWrapperUI {
         @Override
         public void onClick(final View v) {
             MyPopupMenu p = new MyPopupMenu(v.getContext(), v);
-
-            p.getMenu()
-             .add(R.string.one_page)
-             .setIcon(R.drawable.my_glyphicons_two_page_one)
-             .setOnMenuItemClickListener(new OnMenuItemClickListener() {
-
-                 @Override
-                 public boolean onMenuItemClick(MenuItem item) {
-                     closeDialogs();
-                     onModeChange.setImageResource(R.drawable.my_glyphicons_two_page_one);
-                     AppSP.get().isCut = !false;
-                     onCut.onClick(null);
-                     hideShowEditIcon();
-                     return false;
-                 }
-             });
-            p.getMenu()
-             .add(R.string.half_page)
-             .setIcon(R.drawable.my_glyphicons_page_split)
-             .setOnMenuItemClickListener(new OnMenuItemClickListener() {
-
-                 @Override
-                 public boolean onMenuItemClick(MenuItem item) {
-                     closeDialogs();
-                     onModeChange.setImageResource(R.drawable.my_glyphicons_page_split);
-                     AppSP.get().isCut = !true;
-                     onCut.onClick(null);
-                     hideShowEditIcon();
-                     return false;
-                 }
-             });
+            MenuBuilderM.addViewModes(v, p, dc);
+            // The layouts of the paged view, as there (a text book has no half pages). Here the
+            // book is in one page or half ones; two pages go over to the paged view, in that layout
+            MenuBuilderM.addPageLayouts(p, dc.isTextFormat()
+                            ? new int[]{MenuBuilderM.LAYOUT_ONE, MenuBuilderM.LAYOUT_TWO}
+                            : new int[]{MenuBuilderM.LAYOUT_HALF, MenuBuilderM.LAYOUT_ONE, MenuBuilderM.LAYOUT_TWO,
+                                    MenuBuilderM.LAYOUT_COVER_TWO},
+                    AppSP.get().isCut ? MenuBuilderM.LAYOUT_HALF : MenuBuilderM.LAYOUT_ONE, layout -> {
+                closeDialogs();
+                if (layout == MenuBuilderM.LAYOUT_TWO || layout == MenuBuilderM.LAYOUT_COVER_TWO) {
+                    AppSP.get().isCut = false;
+                    AppSP.get().isDouble = true;
+                    AppSP.get().isDoubleCoverAlone = layout == MenuBuilderM.LAYOUT_COVER_TWO;
+                    SettingsManager.getBookSettings().updateFromAppState();
+                    SharedBooks.save(SettingsManager.getBookSettings());
+                    v.post(() -> ExtUtils.switchReadingMode(dc.getActivity(), dc, AppState.READING_MODE_BOOK));
+                    return;
+                }
+                onModeChange.setImageResource(MenuBuilderM.layoutIcon(layout));
+                applyCut(layout == MenuBuilderM.LAYOUT_HALF);
+            });
+            addScrollByChoices(p);
+            MenuBuilderM.addPageEffects(v, p, dc);
             p.show();
             Keyboards.hideNavigation(dc.getActivity());
 
+        }
+
+        /**
+         * How far a tap on the edge or a page key scrolls: a page, a screen, 75% or 50% of one,
+         * or a custom share, which any other value is shown as.
+         */
+        private void addScrollByChoices(MyPopupMenu p) {
+            final int[] steps = {AppState.NEXT_SCREEN_SCROLL_BY_PAGES, 100, 75, 50};
+            final int custom = steps.length;
+            int selected = custom;
+            for (int i = 0; i < steps.length; i++) {
+                if (steps[i] == AppState.get().nextScreenScrollBy) {
+                    selected = i;
+                }
+            }
+            final String screen = dc.getString(R.string.of_screen).toLowerCase(Locale.US);
+            p.getMenu().add(R.string.scroll_distance).asLabel();
+            final boolean[] isCustom = {selected == custom};
+            p.getMenu().setChoiceIcons(selected, i -> {
+                 isCustom[0] = i == custom;
+                 // Custom is set on the slider under the icons, which shows with it
+                 AppState.get().nextScreenScrollBy = i == custom ? AppState.get().nextScreenScrollMyValue : steps[i];
+                 initNextType();
+             }, scrollByIcon(steps[0]), scrollByIcon(steps[1]), scrollByIcon(steps[2]), scrollByIcon(steps[3]),
+             R.drawable.scroll_by_custom)
+             .setChoiceDescriptions(dc.getString(R.string.by_pages), dc.getString(R.string.by_screans),
+                     "75% " + screen, "50% " + screen, dc.getString(R.string.custom_value));
+            p.getMenu().setSeek(1, 100, new MyPopupMenu.SeekRow() {
+                @Override
+                public boolean shown() {
+                    return isCustom[0];
+                }
+
+                @Override
+                public int value() {
+                    // A share set before, from the old list (95%, 25%...), is the custom one
+                    final int by = AppState.get().nextScreenScrollBy;
+                    return by >= 1 && by < 100 && by != 75 && by != 50 ? by : AppState.get().nextScreenScrollMyValue;
+                }
+
+                @Override
+                public void onValue(int value) {
+                    AppState.get().nextScreenScrollMyValue = value;
+                    AppState.get().nextScreenScrollBy = value;
+                    initNextType();
+                }
+            });
+        }
+
+        private void applyCut(boolean cut) {
+            if (AppSP.get().isCut == cut) {
+                return;
+            }
+            AppSP.get().isCut = cut;
+            AppSP.get().isCrop = false;
+            AppState.get().cutP = 50;
+            dc.restartWithAnnotationsSaved();
         }
     };
     ImageView onDocDontext, toolBarButton, linkHistory, lockUnlock, lockUnlockTop, textToSpeachTop, clockIcon,
@@ -255,7 +320,10 @@ public class DocumentWrapperUI {
         }
     };
     ImageView pagesBookmark;
-    View line1, line2, lineFirst, lineClose, closeTop, musicButtonPanel, parentParent, documentTitleBar;
+    View line1, line2, lineFirst, lineClose, closeTop, musicButtonPanel, parentParent, documentTitleBar, musicSeekRow, tapZones;
+    ImageView musicClose, musicSettings, musicPage1;
+    SeekBar musicSeekBar;
+    TextView musicCurrent, musicMax;
     TTSControlsView ttsActive;
     TTSControlsView ttsActivePage;
     SeekBar seekBar, speedSeekBar;
@@ -408,6 +476,16 @@ public class DocumentWrapperUI {
             return true;
         }
         return false;
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    public void onInvalidate(InvalidateMessage event) {
+        dc.redrawPage();
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    public void onEditMark(MessageEditMark edit) {
+        DragingDialogs.dialogEditMark(anchor, dc, updateUIRunnable, edit);
     }
 
     @Subscribe(threadMode = ThreadMode.MAIN)
@@ -729,6 +807,10 @@ public class DocumentWrapperUI {
 
         maxSeek.setText(info.textPage);
         currentSeek.setText(info.textMax);
+        if (musicMax != null) {
+            musicMax.setText(info.textPage);
+            musicCurrent.setText(info.textMax);
+        }
         pagesCountIndicator.setText(info.chText);
 
         currentSeek.setContentDescription(dc.getString(R.string.m_current_page) + " " + info.textMax);
@@ -747,6 +829,11 @@ public class DocumentWrapperUI {
         seekBar.setMax(max - 1);
         seekBar.setProgress(current - 1);
         seekBar.setOnSeekBarChangeListener(onSeek);
+
+        musicSeekBar.setOnSeekBarChangeListener(null);
+        musicSeekBar.setMax(max - 1);
+        musicSeekBar.setProgress(current - 1);
+        musicSeekBar.setOnSeekBarChangeListener(onSeek);
 
         speedSeekBar.setOnSeekBarChangeListener(null);
         speedSeekBar.setMax(AppState.MAX_SPEED);
@@ -792,10 +879,10 @@ public class DocumentWrapperUI {
             zoomMinus.setVisibility(View.GONE);
             crop.setVisibility(View.GONE);
             cut.setVisibility(View.GONE);
-            onModeChange.setVisibility(View.GONE);
+            onModeChange.setImageResource(R.drawable.my_glyphicons_two_page_one);
             onTextReplacement.setVisibility(View.VISIBLE);
 
-            if (AppSP.get().isCrop || AppState.get().isExperimental) {
+            if (AppSP.get().isCrop) {
                 crop.setVisibility(View.VISIBLE);
             }
             if (AppSP.get().isCut) {
@@ -815,11 +902,8 @@ public class DocumentWrapperUI {
             handler.postDelayed(clearFlags, TimeUnit.MINUTES.toMillis(AppState.get().inactivityTime));
         }
 
-        if (AppState.get().isAutoScroll) {
-            pagesBookmark.setVisibility(View.GONE);
-        } else {
-            pagesBookmark.setVisibility(View.VISIBLE);
-        }
+        // The bookmark button stays while the music scrolls: a page is marked as it goes by
+        pagesBookmark.setVisibility(View.VISIBLE);
 
         dc.saveCurrentPage();
         //SharedBooks.save(bs);
@@ -846,25 +930,22 @@ public class DocumentWrapperUI {
             TempHolder.get().documentTitleBarHeight = 0;
         }
 
-        final int dashHeight = Math.min(Dips.dpToPx(220), Dips.screenHeight() / 3);
-        line1.getLayoutParams().height = dashHeight;
-        line2.getLayoutParams().height = dashHeight;
-
-        line1.setLayoutParams(line1.getLayoutParams());
-        line2.setLayoutParams(line2.getLayoutParams());
+        layoutTapZones();
+        // Out of sight while the music scrolls or while it is paused, as asked, or always, though
+        // a tap on one still turns the page
+        final boolean zonesHidden = !AppState.get().isShowRectangularTapZones
+                || (AppState.get().isAutoScroll ? !AppState.get().isShowMusicTapZonesScrolling
+                : !AppState.get().isShowMusicTapZonesPaused);
+        fadeTo(line1, zonesHidden ? 0f : 1f);
+        fadeTo(line2, zonesHidden ? 0f : 1f);
 
     }
 
     public void hideShowPrevNext() {
+        // Musician's tap zones are always there to tap, seen or not: updateUI shows or hides them
         if (dc.isMusicianMode()) {
-            if (AppState.get().isShowRectangularTapZones) {
-                line1.setVisibility(View.VISIBLE);
-                line2.setVisibility(View.VISIBLE);
-            } else {
-                line1.setVisibility(View.GONE);
-                line2.setVisibility(View.GONE);
-
-            }
+            line1.setVisibility(View.VISIBLE);
+            line2.setVisibility(View.VISIBLE);
         }
     }
 
@@ -928,11 +1009,14 @@ public class DocumentWrapperUI {
         if (closePlaylist == null) {
             return;
         }
-        closePlaylist.setVisibility(show && AppState.get().isPlayListVisible ? View.VISIBLE : View.INVISIBLE);
+        // The recent panel has no close of its own any more: the button ahead of its tabs puts it away
+        closePlaylist.setVisibility(View.GONE);
     }
 
     public void showHideHistory() {
         linkHistory.setVisibility(dc.getLinkHistory().isEmpty() ? View.GONE : View.VISIBLE);
+        // It is in the seek line's row, which stands for it when the seek bar is off
+        SeekLine.show(seekLine, true);
     }
 
     @Subscribe
@@ -974,11 +1058,18 @@ public class DocumentWrapperUI {
         quickBookmark = a.getString(R.string.fast_bookmark);
 
         a.findViewById(R.id.showHypenLangPanel).setVisibility(View.GONE);
+        a.findViewById(R.id.showTempBookPanel).setVisibility(View.GONE);
 
         parentParent = a.findViewById(R.id.parentParent);
         documentTitleBar = a.findViewById(R.id.document_title_bar);
         linkHistory = (ImageView) a.findViewById(R.id.linkHistory);
         linkHistory.setOnClickListener(onLinkHistory);
+        // A long press forgets the way back: the pages stay where they are, the button goes
+        linkHistory.setOnLongClickListener(v -> {
+            dc.getLinkHistory().clear();
+            showHideHistory();
+            return true;
+        });
 
         menuLayout = a.findViewById(R.id.menuLayout);
 
@@ -1082,11 +1173,20 @@ public class DocumentWrapperUI {
         zoomMinus = a.findViewById(R.id.zoomMinus);
         zoomMinus.setOnClickListener(onMinus);
 
+        tapZones = a.findViewById(R.id.tapZones);
+        // Turned, the zones the screen keeps for the other way are put in place
+        tapZones.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l > 0 && b - t > 0 && (r - l > b - t) != tapZonesLandscape) {
+                layoutTapZones();
+            }
+        });
         line1 = a.findViewById(R.id.line1);
         line1.setOnClickListener(onPrevPage);
+        line1.setOnTouchListener(new TapZoneDrag());
 
         line2 = a.findViewById(R.id.line2);
         line2.setOnClickListener(onNextPage);
+        line2.setOnTouchListener(new TapZoneDrag());
 
         lineClose = a.findViewById(R.id.lineClose);
         lineClose.setOnClickListener(onClose);
@@ -1094,6 +1194,17 @@ public class DocumentWrapperUI {
         closeTop = a.findViewById(R.id.closeTop);
         closeTop.setOnClickListener(onClose);
         closeTop.setOnLongClickListener(onCloseLongClick);
+        musicSeekRow = a.findViewById(R.id.musicSeekRow);
+        musicSeekBar = a.findViewById(R.id.musicSeekBar);
+        musicCurrent = a.findViewById(R.id.musicCurrent);
+        musicMax = a.findViewById(R.id.musicMax);
+        musicClose = a.findViewById(R.id.musicClose);
+        musicClose.setOnClickListener(onClose);
+        musicClose.setOnLongClickListener(onCloseLongClick);
+        musicPage1 = a.findViewById(R.id.musicPage1);
+        musicPage1.setOnClickListener(onGoToPAge1);
+        musicSettings = a.findViewById(R.id.musicSettings);
+        musicSettings.setOnClickListener(v -> DragingDialogs.dialogMusicianSettings(anchor, dc, onRefresh));
 
         lineFirst = a.findViewById(R.id.lineFirst);
         lineFirst.setOnClickListener(onGoToPAge1);
@@ -1156,7 +1267,11 @@ public class DocumentWrapperUI {
 
         onModeChange = (ImageView) a.findViewById(R.id.onModeChange);
         onModeChange.setOnClickListener(onModeChangeClick);
+        // Ringed as the library button is
+        TintUtil.setRingColor(onModeChange, MagicHelper.getTextOrIconColor());
         onModeChange.setImageResource(AppSP.get().isCut ? R.drawable.my_glyphicons_page_split : R.drawable.my_glyphicons_two_page_one);
+        // The scroll button stands for it here: the pages and the scroll, one popup for both
+        onModeChange.setVisibility(View.GONE);
 
         View prefTop = a.findViewById(R.id.prefTop);
         prefTop.setOnClickListener(onPrefTop);
@@ -1205,7 +1320,7 @@ public class DocumentWrapperUI {
         // reads as one mark rather than a grey box with a coloured label inside it.
         TintUtil.setRingColor(nextTypeBootom, MagicHelper.getTextOrIconColor());
 
-        nextTypeBootom.setOnClickListener(onNextType);
+        nextTypeBootom.setOnClickListener(onModeChangeClick);
 
         nextScreenType = ((ImageView) a.findViewById(R.id.imageNextScreen));
         nextScreenType.setOnClickListener(onNextType);
@@ -1225,9 +1340,19 @@ public class DocumentWrapperUI {
         ttsActive.setDC(dc);
         ttsActive.hideStop();
         moveTtsControlsIntoPanel();
+        // Turned on its side the bottom panel stands its rows side by side
+        LandscapeSplit.footer(a);
+        // The panel over the loading book as it will stand once the book is up
+        DialogsPlaylist.preparePanel(a);
         ttsActivePage = a.findViewById(R.id.ttsActivePage);
         ttsActivePage.setDC(dc);
         ttsActivePage.onPage();
+        // Back on the page being read, the panels make way for it
+        ttsActive.setOnCurrentPage(() -> {
+            if (AppState.get().isEditMode) {
+                doShowHideWrapperControlls();
+            }
+        });
         ttsActive.addOnDialogRunnable(new Runnable() {
 
             @Override
@@ -1339,12 +1464,29 @@ public class DocumentWrapperUI {
         updateSeekBarColorAndSize();
         BrightnessHelper.updateOverlay(overlay);
 
-        TintUtil.setTintBgSimple(a.findViewById(R.id.menuLayout), AppState.get().transparencyUI);
-        TintUtil.setTintBgSimple(a.findViewById(R.id.bottomBar1), AppState.get().transparencyUI);
-        TintUtil.setBackgroundFillColorBottomRight(lirbiLogo, ColorUtils.setAlphaComponent(TintUtil.color, AppState.get().transparencyUI));
+        TintUtil.setReaderBar(a.findViewById(R.id.menuLayout), AppState.get().transparencyUI, true);
+        TintUtil.setReaderBar(a.findViewById(R.id.bottomBar1), AppState.get().transparencyUI, false);
+        DocumentController.repaintBarStrips(a);
         // The name of the mode is set in the colour the book's own title beside it is, rather
         // than in a white of its own.
-        lirbiLogo.setTextColor(MagicHelper.getTextOrIconColor());
+        paintMusicButtons();
+        // The close and settings buttons are circles as tall as the mode's name beside them
+        lirbiLogo.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            final int size = b - t;
+            for (final View round : new View[]{musicClose, musicSettings, musicPage1}) {
+                final ViewGroup.LayoutParams lp = round.getLayoutParams();
+                if (size > 0 && (lp.width != size || lp.height != size)) {
+                    lp.width = lp.height = size;
+                    round.post(() -> round.setLayoutParams(lp));
+                }
+            }
+            // The slider between them as tall as well
+            final ViewGroup.LayoutParams row = musicSeekRow.getLayoutParams();
+            if (size > 0 && row.height != size) {
+                row.height = size;
+                musicSeekRow.post(() -> musicSeekRow.setLayoutParams(row));
+            }
+        });
         tintSpeed();
 
         pageshelper = (LinearLayout) a.findViewById(R.id.pageshelper);
@@ -1375,10 +1517,8 @@ public class DocumentWrapperUI {
             lineFirst.setVisibility(View.VISIBLE);
             lineClose.setVisibility(View.VISIBLE);
 
+            // The title bar's own buttons are left out: the panels under it carry the same
             goToPage1.setVisibility(View.VISIBLE);
-            goToPage1Top.setVisibility(View.VISIBLE);
-            lockUnlockTop.setVisibility(View.VISIBLE);
-            closeTop.setVisibility(View.VISIBLE);
 
             reverseKeysIndicator.setVisibility(View.GONE);
             textToSpeachTop.setVisibility(View.GONE);
@@ -1412,8 +1552,12 @@ public class DocumentWrapperUI {
         // TintUtil.setBackgroundFillColorBottomRight(ttsActive,
         // ColorUtils.setAlphaComponent(TintUtil.color, 230));
 
-        //int textColor = MagicHelper.getTextOrIconColor();
+        // The title bar stands on the panels' colour: left at its grey default, it is written in
+        // the panels' own text colour; a colour chosen in the status bar settings is kept
         int textColor = TintUtil.getStatusBarTextColor();
+        if (textColor == Color.parseColor(AppState.TEXT_COLOR_DAY) || textColor == Color.parseColor(AppState.TEXT_COLOR_NIGHT)) {
+            textColor = MagicHelper.getTextOrIconColor();
+        }
 
         TintUtil.setTintText(bookName, textColor);
         TintUtil.setTintImageWithAlpha(textToSpeachTop, textColor);
@@ -1431,7 +1575,12 @@ public class DocumentWrapperUI {
         TintUtil.setTintImageWithAlpha(batteryIcon, textColor).setImageAlpha(200);
 
         //int titleColor = AppState.get().isDayNotInvert ? MagicHelper.otherColor(AppState.get().colorDayBg, -0.05f) : MagicHelper.otherColor(AppState.get().colorNigthBg, 0.05f);
-        titleBar.setBackgroundColor(TintUtil.color);
+        // The row the title bar stands in is painted instead, status bar strip and all
+        titleBar.setBackgroundColor(Color.TRANSPARENT);
+        TintUtil.setReaderBar(a.findViewById(R.id.menuLayout), AppState.get().transparencyUI, true);
+        TintUtil.setReaderBar(a.findViewById(R.id.bottomBar1), AppState.get().transparencyUI, false);
+        DocumentController.repaintBarStrips(a);
+        paintMusicButtons();
 
         int progressColor = TintUtil.color;
 
@@ -1441,14 +1590,30 @@ public class DocumentWrapperUI {
         progressDraw.requestLayout();
 
         // textSize
-        bookName.setTextSize(AppState.get().statusBarTextSizeAdv);
-        pagesCountIndicator.setTextSize(AppState.get().statusBarTextSizeAdv);
-        currentTime.setTextSize(AppState.get().statusBarTextSizeAdv);
-        batteryLevel.setTextSize(AppState.get().statusBarTextSizeAdv);
-        reverseKeysIndicator.setTextSize(AppState.get().statusBarTextSizeAdv);
-        lirbiLogo.setTextSize(AppState.get().statusBarTextSizeAdv);
+        final int titleTextSize = dc.isMusicianMode() ? AppState.get().statusBarTextSizeMusician : AppState.get().statusBarTextSizeAdv;
+        bookName.setTextSize(titleTextSize);
+        pagesCountIndicator.setTextSize(titleTextSize);
+        currentTime.setTextSize(titleTextSize);
+        batteryLevel.setTextSize(titleTextSize);
+        reverseKeysIndicator.setTextSize(titleTextSize);
+        lirbiLogo.setTextSize(titleTextSize);
+        // Musician's name button, and the round buttons and slider that take its height, in
+        // the size chosen for them
+        if (dc.isMusicianMode()) {
+            final float scale = musicButtonScale();
+            lirbiLogo.setTextSize(titleTextSize * scale);
+            lirbiLogo.getLayoutParams().height = Dips.dpToPx(Math.round(32 * scale));
+            final int side = Dips.dpToPx(Math.round(16 * scale));
+            lirbiLogo.setPadding(side, 0, side, 0);
+            final int inner = Dips.dpToPx(Math.round(7 * scale));
+            musicSettings.setPadding(inner, inner, inner, inner);
+            final int close = Dips.dpToPx(Math.round(8 * scale));
+            musicClose.setPadding(close, close, close, close);
+            musicPage1.setPadding(close, close, close, close);
+            lirbiLogo.requestLayout();
+        }
 
-        int iconSize = Dips.spToPx(AppState.get().statusBarTextSizeAdv);
+        int iconSize = Dips.spToPx(titleTextSize);
 
         textToSpeachTop.getLayoutParams().height = textToSpeachTop.getLayoutParams().width = iconSize;
         lockUnlockTop.getLayoutParams().height = lockUnlockTop.getLayoutParams().width = iconSize;
@@ -1480,8 +1645,20 @@ public class DocumentWrapperUI {
     @TargetApi(Build.VERSION_CODES.JELLY_BEAN)
     public void tintSpeed() {
         try {
-            int tintColor = MagicHelper.getTintColor();
-            speedSeekBar.getProgressDrawable().mutate().setColorFilter(new PorterDuffColorFilter(tintColor, PorterDuff.Mode.SRC_IN));
+            // The speed bar over the page is as see-through as the panels
+            seekSpeedLayot.setAlpha(AppState.get().transparencyUI / 255f);
+            int tintColor = MagicHelper.getMusicColor();
+            if (dc.isMusicianMode()) {
+                // Its centre line as wide as the lines across it: the system's track keeps 2dp
+                // however tall the bar is let be, so it has one of its own
+                speedSeekBar.setProgressDrawable(speedTrack(tintColor, Dips.dpToPx(AppState.get().musicSpeedLineWidth)));
+                // The theme's tint would paint the passed part over in its own colour; the rest
+                // keeps its faintness under a tint of the same colour
+                speedSeekBar.setProgressTintList(ColorStateList.valueOf(tintColor));
+                speedSeekBar.setProgressBackgroundTintList(ColorStateList.valueOf(tintColor));
+            } else {
+                speedSeekBar.getProgressDrawable().mutate().setColorFilter(new PorterDuffColorFilter(tintColor, PorterDuff.Mode.SRC_IN));
+            }
 
             speedSeekBar.getThumb().setColorFilter(new PorterDuffColorFilter(tintColor, PorterDuff.Mode.SRC_IN));
 
@@ -1491,9 +1668,15 @@ public class DocumentWrapperUI {
 
             seekBar.getThumb().setColorFilter(new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN));
 
-            //line1.getBackground().
-            TintUtil.setStrokeColorWithDash(line1, tintColor);
-            TintUtil.setStrokeColorWithDash(line2, tintColor);
+            paintTapZone(line1);
+            paintTapZone(line2);
+            SpeedBgView speedBg = dc.getActivity().findViewById(R.id.speedBgView1);
+            if (speedBg != null) {
+                speedBg.setBorderColor(tintColor);
+                if (dc.isMusicianMode()) {
+                    speedBg.setLineWidth(Dips.dpToPx(AppState.get().musicSpeedLineWidth));
+                }
+            }
 
         } catch (Exception e) {
             LOG.e(e);
@@ -1585,7 +1768,7 @@ public class DocumentWrapperUI {
                 name = screens;
             }
 
-            popupMenu.getMenu().add(name).setOnMenuItemClickListener(new OnMenuItemClickListener() {
+            popupMenu.getMenu().add(name).setIcon(scrollByIcon(values.get(i))).setOnMenuItemClickListener(new OnMenuItemClickListener() {
 
                 @Override
                 public boolean onMenuItemClick(MenuItem item) {
@@ -1597,56 +1780,55 @@ public class DocumentWrapperUI {
             });
         }
 
-        popupMenu.getMenu().add(R.string.custom_value).setOnMenuItemClickListener(new OnMenuItemClickListener() {
-
-            @Override
-            public boolean onMenuItemClick(MenuItem item) {
-                Activity a = dc.getActivity();
-                final AlertDialog.Builder builder = new AlertDialog.Builder(a);
-                builder.setTitle(R.string.custom_value);
-
-                final CustomSeek myValue = new CustomSeek(a);
-                myValue.init(1, 100, AppState.get().nextScreenScrollMyValue);
-                myValue.setOnSeekChanged(new IntegerResponse() {
-
-                    @Override
-                    public boolean onResultRecive(int result) {
-                        AppState.get().nextScreenScrollMyValue = result;
-                        myValue.setValueText(AppState.get().nextScreenScrollMyValue + "%");
-                        return false;
-                    }
-                });
-                myValue.setValueText(AppState.get().nextScreenScrollMyValue + "%");
-
-                builder.setView(myValue);
-
-                builder.setPositiveButton(R.string.apply, new OnClickListener() {
-
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        AppState.get().nextScreenScrollBy = AppState.get().nextScreenScrollMyValue;
-                        initNextType();
-                        Keyboards.hideNavigation(dc.getActivity());
-
-                    }
-                });
-                builder.setNegativeButton(R.string.cancel, new OnClickListener() {
-
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-
-                    }
-                });
-
-                builder.show();
-
-                return false;
-            }
-
+        popupMenu.getMenu().add(R.string.custom_value).setIcon(R.drawable.scroll_by_custom).setOnMenuItemClickListener(item -> {
+            showCustomScrollBy();
+            return false;
         });
 
         popupMenu.show();
 
+    }
+
+    /** Asks for the share of the screen to scroll by, 1 to 100%. */
+    private void showCustomScrollBy() {
+        Activity a = dc.getActivity();
+        final AlertDialog.Builder builder = new AlertDialog.Builder(a);
+        builder.setTitle(R.string.custom_value);
+
+        final CustomSeek myValue = new CustomSeek(a);
+        myValue.init(1, 100, AppState.get().nextScreenScrollMyValue);
+        myValue.setOnSeekChanged(new IntegerResponse() {
+
+            @Override
+            public boolean onResultRecive(int result) {
+                AppState.get().nextScreenScrollMyValue = result;
+                myValue.setValueText(AppState.get().nextScreenScrollMyValue + "%");
+                return false;
+            }
+        });
+        myValue.setValueText(AppState.get().nextScreenScrollMyValue + "%");
+
+        builder.setView(myValue);
+
+        builder.setPositiveButton(R.string.apply, new OnClickListener() {
+
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                AppState.get().nextScreenScrollBy = AppState.get().nextScreenScrollMyValue;
+                initNextType();
+                Keyboards.hideNavigation(dc.getActivity());
+
+            }
+        });
+        builder.setNegativeButton(R.string.cancel, new OnClickListener() {
+
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+
+            }
+        });
+
+        builder.show();
     }
 
     public View.OnClickListener onBookmarks = new View.OnClickListener() {
@@ -1676,21 +1858,51 @@ public class DocumentWrapperUI {
         } else {
             toolBarButton.setImageResource(R.drawable.glyphicons_305_no_symbol);
         }
-        if (AppState.get().isEditMode || AppState.get().isShowToolBar) {
-            titleBar.setVisibility(View.VISIBLE);
-        } else {
-            titleBar.setVisibility(View.GONE);
+        // Musician's mode with the panels away has no bar: only its name, the page slider and
+        // a close button, each on a round of the bar's colour, over the page. With the panels
+        // up its name stands ringed at the head of the title bar scroll mode has.
+        final boolean musicianBare = dc.isMusicianMode() && !AppState.get().isEditMode;
+        final boolean titleShown = !musicianBare && (AppState.get().isEditMode || AppState.get().isShowToolBar);
+        titleBar.setVisibility(titleShown ? View.VISIBLE : View.GONE);
+        // The row is painted, as see-through as the other panels, only while it is a bar
+        a.findViewById(R.id.underLayout).setBackgroundColor(titleShown
+                ? ColorUtils.setAlphaComponent(TintUtil.readerPanelColor(), AppState.get().transparencyUI)
+                : Color.TRANSPARENT);
+        if (musicClose != null) {
+            lirbiLogo.setVisibility(dc.isMusicianMode() ? View.VISIBLE : View.GONE);
+            // Without the slider its place is kept, so the close button stays at the far end
+            musicSeekRow.setVisibility(!musicianBare ? View.GONE
+                    : AppState.get().isShowMusicSeekBar ? View.VISIBLE : View.INVISIBLE);
+            final boolean closeShown = musicianBare && AppState.get().isShowMusicClose;
+            musicClose.setVisibility(closeShown ? View.VISIBLE : View.GONE);
+            musicPage1.setVisibility(musicianBare && AppState.get().isShowMusicPage1 ? View.VISIBLE : View.GONE);
+            // Without the close button the slider keeps the gap from the edge it kept
+            final ViewGroup.MarginLayoutParams seekLp = (ViewGroup.MarginLayoutParams) musicSeekRow.getLayoutParams();
+            final int seekRight = closeShown ? 0 : Dips.dpToPx(8);
+            if (seekLp.rightMargin != seekRight) {
+                seekLp.rightMargin = seekRight;
+                musicSeekRow.setLayoutParams(seekLp);
+            }
+            // The mode's settings are offered only with the panels up
+            musicSettings.setVisibility(dc.isMusicianMode() && titleShown ? View.VISIBLE : View.GONE);
+            paintMusicButtons();
+            // The bookmarks keep the gap the bar's buttons keep from the edge, unless they
+            // stand under musician's row, which keeps one under it already
+            if (musicButtonPanel != null) {
+                musicButtonPanel.setPadding(musicButtonPanel.getPaddingLeft(), musicianBare ? 0 : Dips.DP_6,
+                                            musicButtonPanel.getPaddingRight(), musicButtonPanel.getPaddingBottom());
+            }
         }
 
 
-        if (AppState.get().isShowReadingProgress && AppState.get().isEditMode) {
+        if (musicianBare || AppState.get().isShowReadingProgress && AppState.get().isEditMode) {
             progressDraw.setVisibility(View.GONE);
         } else {
             progressDraw.setVisibility(AppState.get().isShowReadingProgress ? View.VISIBLE : View.GONE);
         }
 
 
-        toolBarButton.setVisibility(View.VISIBLE);
+        toolBarButton.setVisibility(dc.isMusicianMode() ? View.GONE : View.VISIBLE);
 
         batteryLevel.setVisibility(AppState.get().isShowBattery ? View.VISIBLE : View.GONE);
         batteryIcon.setVisibility(AppState.get().isShowBattery ? View.VISIBLE : View.GONE);
@@ -1700,21 +1912,98 @@ public class DocumentWrapperUI {
 
     }
 
-    public void initNextType() {
-        if (AppState.get().nextScreenScrollBy == AppState.NEXT_SCREEN_SCROLL_BY_PAGES) {
-            nextTypeBootom.setText(R.string.by_pages);
-            nextScreenType.setImageResource(R.drawable.my_glyphicons_full_page);
+    /** The icon of a scroll by pages or by a share of the screen, as the menu and its button show it. */
+    private static int scrollByIcon(int scrollBy) {
+        switch (scrollBy) {
+            case AppState.NEXT_SCREEN_SCROLL_BY_PAGES:
+                return R.drawable.scroll_by_page;
+            case 100:
+                return R.drawable.scroll_by_100;
+            case 95:
+                return R.drawable.scroll_by_95;
+            case 75:
+                return R.drawable.scroll_by_75;
+            case 50:
+                return R.drawable.scroll_by_50;
+            case 25:
+                return R.drawable.scroll_by_25;
+            case 10:
+                return R.drawable.scroll_by_10;
+            default:
+                return R.drawable.scroll_by_custom;
+        }
+    }
 
+    /**
+     * A ringed button's mark: before its name, or alone, drawn in the middle of the ring - a
+     * text view with no text would leave it at the left wherever the row makes the button
+     * wider or narrower than the mark. The ring itself is kept, as it was coloured for the
+     * theme, for the button to be dressed again and for others to copy.
+     */
+    public static void pillIcon(TextView button, Drawable icon, boolean alone) {
+        Object ring = button.getTag(R.id.pillRing);
+        if (!(ring instanceof Drawable)) {
+            ring = button.getBackground();
+            button.setTag(R.id.pillRing, ring);
+        }
+        // As large as the marks of the buttons beside it, in the colour of the name
+        final int size = Dips.dpToPx(24);
+        icon = icon.mutate();
+        icon.setColorFilter(new PorterDuffColorFilter(MagicHelper.getTextOrIconColor(), PorterDuff.Mode.SRC_IN));
+        if (alone && ring != null) {
+            final LayerDrawable layers = new LayerDrawable(new Drawable[]{(Drawable) ring, icon});
+            layers.setLayerGravity(1, Gravity.CENTER);
+            layers.setLayerSize(1, size, size);
+            button.setBackground(layers);
+            button.setCompoundDrawables(null, null, null, null);
+            button.setMinWidth(size + Dips.dpToPx(20));
+            button.setMinimumWidth(size + Dips.dpToPx(20));
+        } else {
+            button.setBackground((Drawable) ring);
+            icon.setBounds(0, 0, size, size);
+            button.setCompoundDrawables(icon, null, null, null);
+            button.setCompoundDrawablePadding(Dips.DP_6);
+        }
+    }
+
+    public void initNextType() {
+        final String name;
+        if (AppState.get().nextScreenScrollBy == AppState.NEXT_SCREEN_SCROLL_BY_PAGES) {
+            name = dc.getString(R.string.by_pages);
+            nextScreenType.setImageResource(R.drawable.my_glyphicons_full_page);
         } else {
             if (AppState.get().nextScreenScrollBy == 100) {
-                nextTypeBootom.setText(dc.getString(R.string.by_screans));
+                name = dc.getString(R.string.by_screans);
             } else {
-                nextTypeBootom.setText(AppState.get().nextScreenScrollBy + "% " + dc.getString(R.string.of_screen));
+                name = AppState.get().nextScreenScrollBy + "% " + dc.getString(R.string.of_screen);
             }
             nextScreenType.setImageResource(R.drawable.my_glyphicons_halp_page);
-
         }
 
+        // The button is the icon of the scroll it is set to, alone, in either orientation:
+        // turned on its side the row has only half the bar beside the reading controls
+        // (LandscapeSplit), so the name goes into the description only
+        nextTypeBootom.setText("");
+        // Both its icons in words: read out, and shown on a long press
+        final String described = MenuBuilderM.layoutName(a, AppSP.get().isCut ? MenuBuilderM.LAYOUT_HALF : MenuBuilderM.LAYOUT_ONE)
+                + ", " + name;
+        nextTypeBootom.setContentDescription(described);
+        TooltipCompat.setTooltipText(nextTypeBootom, described);
+        nextTypeBootom.setMinWidth(0);
+        nextTypeBootom.setMinimumWidth(0);
+        // No wider than the icon and its ring, so it stands in the middle
+        if (nextTypeBootom.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            final LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) nextTypeBootom.getLayoutParams();
+            if (lp.weight != 0) {
+                lp.weight = 0;
+                nextTypeBootom.setLayoutParams(lp);
+            }
+        }
+        // The pages alone in the ring, as the page button in the paged view has them
+        final Drawable pages = ContextCompat.getDrawable(a, AppSP.get().isCut ? R.drawable.my_glyphicons_page_split : R.drawable.my_glyphicons_two_page_one);
+        if (pages != null) {
+            pillIcon(nextTypeBootom, pages, true);
+        }
     }
 
     public View.OnLongClickListener onBookmarksLong = new View.OnLongClickListener() {
@@ -1742,7 +2031,7 @@ public class DocumentWrapperUI {
     private void hideShowAnnotationLineInt() {
 
         try {
-            if(!AppState.get().isSaveAnnotatationsAutomatically){
+            if (AppState.get().annotationsSaveMode != AppState.ANNOTATIONS_SAVE_AUTO) {
                 return;
             }
             if (!dc.getCurrentBook().getPath().endsWith(".pdf")) {
@@ -1763,6 +2052,7 @@ public class DocumentWrapperUI {
     public void hideShow() {
         showTtsPageControls();
         hideShowAnnotationLine();
+        showPagesHelper();
 
         if (AppState.get().isEnableAccessibility) {
             //AppState.get().isEditMode = true;
@@ -1789,11 +2079,9 @@ public class DocumentWrapperUI {
         }
 
         if (dc.isMusicianMode()) {
-            if (AppState.get().isAutoScroll) {
-                seekSpeedLayot.setVisibility(View.VISIBLE);
-            } else {
-                seekSpeedLayot.setVisibility(View.GONE);
-            }
+            // The speed bar is there while the music scrolls, or while it is paused, as asked
+            fadeShow(seekSpeedLayot, AppState.get().isAutoScroll ? AppState.get().isShowMusicSpeedScrolling
+                    : AppState.get().isShowMusicSpeedPaused, AppState.get().transparencyUI / 255f);
         } else {
             if (AppState.get().isEditMode && AppState.get().isAutoScroll) {
                 seekSpeedLayot.setVisibility(View.VISIBLE);
@@ -1802,11 +2090,11 @@ public class DocumentWrapperUI {
             }
         }
 
-        if (dc.isMusicianMode()) {
-            lirbiLogo.setVisibility(View.VISIBLE);
-        } else {
-            lirbiLogo.setVisibility(View.GONE);
-        }
+        lirbiLogo.setVisibility(dc.isMusicianMode() ? View.VISIBLE : View.GONE);
+        // Put out of sight while the music scrolls with the panels away, as asked; a tap where
+        // it stands still brings the panels back
+        fadeTo(lirbiLogo, dc.isMusicianMode() && !AppState.get().isEditMode && AppState.get().isAutoScroll
+                && !AppState.get().isShowMusicButtonScrolling ? 0f : 1f);
 
         // hideSeekBarInReadMode();
         // showHideHavigationBar();
@@ -1840,16 +2128,22 @@ public class DocumentWrapperUI {
         ((ViewGroup) slot).addView(ttsActive, lp);
     }
 
+    /** Until the book is open the reading controls stay out of the upright panel. */
+    private boolean bookLoading = true;
+
     /**
-     * The reading controls stand with the panels while they are open. With the panels closed a
-     * second line of them stands on the page, below the words, unless the TTS dialog's advanced
-     * settings turn it off.
+     * The reading controls stand with the panels while they are open: on their side always, as
+     * half of the split row, so the book can be started from there; upright only while speech is
+     * running, and never while the book is still loading. With the panels closed a second line of
+     * them stands on the page, below the words, while speech is running, unless the TTS dialog's
+     * advanced settings turn it off.
      */
-    private void showTtsControls() {
+    public void showTtsControls() {
         if (ttsActive == null) {
             return;
         }
-        ttsActive.setVisibility(TxtUtils.visibleIf(!TTSEngine.get().isShutdown() && AppState.get().isEditMode));
+        final boolean shown = LandscapeSplit.isLandscape(a) || !bookLoading && !TTSEngine.get().isShutdown();
+        ttsActive.setVisibility(TxtUtils.visibleIf(AppState.get().isEditMode && shown));
         showTtsPageControls();
     }
 
@@ -1897,7 +2191,7 @@ public class DocumentWrapperUI {
         updateLock();
 
         bottomBar.setVisibility(View.VISIBLE);
-        seekLine.setVisibility(AppState.get().isShowBottomSeekBar ? View.VISIBLE : View.GONE);
+        SeekLine.show(seekLine, true);
         //adFrame.setVisibility(View.VISIBLE);
         // adFrame.setClickable(true);
         // adFrame.setTag(null);
@@ -2071,11 +2365,8 @@ public class DocumentWrapperUI {
             if (dc != null && passwordProtected) {
                 editTop2.setVisibility(View.GONE);
             } else {
-                if (AppsConfig.MUPDF_FZ_VERSION.equals(AppsConfig.MUPDF_1_11)) {
-                    editTop2.setVisibility(View.VISIBLE);
-                } else {
-                    editTop2.setVisibility(View.VISIBLE);
-                }
+                // Only where the drawing can be written into the PDF, as paged mode has it
+                editTop2.setVisibility(dc != null && dc.isAnnotationsInsideDocument() ? View.VISIBLE : View.GONE);
             }
         }
 
@@ -2122,6 +2413,7 @@ public class DocumentWrapperUI {
     }
 
     public void showPagesHelper() {
+        tintSpeed();
         try {
             BookmarkPanel.showPagesHelper(pageshelper, musicButtonPanel, dc, pagesBookmark, quickBookmark, onRefresh);
         } catch (Exception e) {
@@ -2190,6 +2482,7 @@ public class DocumentWrapperUI {
 
                     DialogsPlaylist.dispalyPlaylist(a, dc);
                     HypenPanelHelper.init(parentParent, dc);
+                    TempBookPanelHelper.init(parentParent, dc);
 
                     showPagesHelper();
 
@@ -2250,6 +2543,14 @@ public class DocumentWrapperUI {
 
     public void onLoadBookFinish() {
         onCloseBook.setVisibility(View.VISIBLE);
+        bookLoading = false;
+        showTtsControls();
+        // Opened with a TV remote: the page alone, which has the focus
+        if (parentParent != null && !parentParent.isInTouchMode() && !AppState.get().isEnableAccessibility) {
+            AppState.get().isEditMode = false;
+            hideShow();
+            parentParent.requestFocus();
+        }
     }
 
     Runnable updateUIRunnable = new Runnable() {
@@ -2286,6 +2587,301 @@ public class DocumentWrapperUI {
             hideAds();
         }
     };
+
+    /** Puts the tap zones where the user left them, or where they start. */
+    private void layoutTapZones() {
+        tapZones.post(() -> {
+            final int w = tapZones.getWidth();
+            final int h = tapZones.getHeight();
+            if (w == 0 || h == 0) {
+                return;
+            }
+            tapZonesLandscape = w > h;
+            final float[] zones = tapZoneFractions(h, tapZonesLandscape);
+            placeTapZone(line1, zones, 0, w, h);
+            placeTapZone(line2, zones, 4, w, h);
+        });
+    }
+
+    // Which way the screen was turned when the tap zones were last put in place: each way keeps
+    // its own, and they are put in place again on a turn
+    private boolean tapZonesLandscape;
+
+    private static float[] tapZoneFractions(int height, boolean landscape) {
+        try {
+            final String[] saved = (landscape ? AppState.get().musicTapZonesLandscape
+                    : AppState.get().musicTapZones).split(",");
+            if (saved.length == 8) {
+                final float[] zones = new float[8];
+                for (int i = 0; i < 8; i++) {
+                    zones[i] = Float.parseFloat(saved[i]);
+                }
+                return zones;
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        // Where they start: a third of the width at either side, a little below the title bar,
+        // and a third of the screen tall at most
+        final float w = 1f / 3;
+        final float y = Dips.dpToPx(64) / (float) height;
+        final float h = Math.min(Dips.dpToPx(220), Dips.screenHeight() / 3) / (float) height;
+        return new float[]{0, y, w, h, 1 - w, y, w, h};
+    }
+
+    private static void placeTapZone(View zone, float[] zones, int i, int w, int h) {
+        final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) zone.getLayoutParams();
+        lp.gravity = Gravity.TOP | Gravity.LEFT;
+        lp.leftMargin = Math.round(zones[i] * w);
+        lp.topMargin = Math.round(zones[i + 1] * h);
+        lp.width = Math.round(zones[i + 2] * w);
+        lp.height = Math.round(zones[i + 3] * h);
+        zone.setLayoutParams(lp);
+    }
+
+    private void saveTapZones() {
+        final float w = tapZones.getWidth();
+        final float h = tapZones.getHeight();
+        if (w == 0 || h == 0) {
+            return;
+        }
+        final StringBuilder zones = new StringBuilder();
+        for (View zone : new View[]{line1, line2}) {
+            final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) zone.getLayoutParams();
+            for (float value : new float[]{lp.leftMargin / w, lp.topMargin / h, lp.width / w, lp.height / h}) {
+                zones.append(zones.length() == 0 ? "" : ",").append(value);
+            }
+        }
+        if (w > h) {
+            AppState.get().musicTapZonesLandscape = zones.toString();
+        } else {
+            AppState.get().musicTapZones = zones.toString();
+        }
+    }
+
+    /**
+     * While the scrolling is paused a tap zone is taken with a finger and put elsewhere, or,
+     * taken near one of its edges, made bigger or smaller on that side. A tap still turns the
+     * page; while the music scrolls the zone is left to its tap alone.
+     */
+    private class TapZoneDrag implements View.OnTouchListener {
+        private final int edge = Dips.dpToPx(28);
+        private final int min = Dips.dpToPx(48);
+        private final int slop = Dips.dpToPx(8);
+        private float downX, downY;
+        private int left, top, width, height;
+        private boolean l, t, r, b, dragging;
+
+        @Override
+        public boolean onTouch(View v, MotionEvent e) {
+            if (AppState.get().isAutoScroll) {
+                return false;
+            }
+            final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = e.getRawX();
+                    downY = e.getRawY();
+                    left = lp.leftMargin;
+                    top = lp.topMargin;
+                    width = v.getWidth();
+                    height = v.getHeight();
+                    l = e.getX() < edge;
+                    r = e.getX() > width - edge;
+                    t = e.getY() < edge;
+                    b = e.getY() > height - edge;
+                    dragging = false;
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    final int dx = Math.round(e.getRawX() - downX);
+                    final int dy = Math.round(e.getRawY() - downY);
+                    if (!dragging && Math.hypot(dx, dy) < slop) {
+                        return true;
+                    }
+                    dragging = true;
+                    final int w = tapZones.getWidth();
+                    final int h = tapZones.getHeight();
+                    int nl = left, nt = top, nw = width, nh = height;
+                    if (!(l || r || t || b)) {
+                        nl = clamp(left + dx, 0, w - width);
+                        nt = clamp(top + dy, 0, h - height);
+                    } else {
+                        if (l) {
+                            nl = clamp(left + dx, 0, left + width - min);
+                            nw = left + width - nl;
+                        }
+                        if (r) {
+                            nw = clamp(width + dx, min, w - left);
+                        }
+                        if (t) {
+                            nt = clamp(top + dy, 0, top + height - min);
+                            nh = top + height - nt;
+                        }
+                        if (b) {
+                            nh = clamp(height + dy, min, h - top);
+                        }
+                    }
+                    lp.leftMargin = nl;
+                    lp.topMargin = nt;
+                    lp.width = nw;
+                    lp.height = nh;
+                    v.setLayoutParams(lp);
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                    if (dragging) {
+                        saveTapZones();
+                    } else {
+                        v.performClick();
+                    }
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    if (dragging) {
+                        saveTapZones();
+                    }
+                    return true;
+            }
+            return false;
+        }
+
+        private int clamp(int value, int low, int high) {
+            return Math.max(low, Math.min(value, Math.max(low, high)));
+        }
+    }
+
+    /**
+     * A musician's tap zone: a faint round of the mode's colour with no outline drawn over
+     * the music, or, as chosen in the mode's settings, see-through with a dotted line round it.
+     */
+    private static void paintTapZone(View zone) {
+        final GradientDrawable fill = new GradientDrawable();
+        fill.setCornerRadius(Dips.dpToPx(16));
+        if (AppState.get().isMusicTapZonesDotted) {
+            // Or see-through, with only a dotted line round it in the mode's colour
+            fill.setColor(Color.TRANSPARENT);
+            // as see-through as the panels
+            // as see-through as the panels, as wide as chosen, the dots growing with it
+            final int width = Math.max(1, AppState.get().musicTapZoneLineWidth);
+            fill.setStroke(Dips.dpToPx(width),
+                           ColorUtils.setAlphaComponent(MagicHelper.getMusicColor(), AppState.get().transparencyUI),
+                           Dips.dpToPx(Math.max(6, width * 3)), Dips.dpToPx(Math.max(5, width * 5 / 2)));
+        } else {
+            // faint, and fainter as the panels are made more see-through
+            fill.setColor(ColorUtils.setAlphaComponent(MagicHelper.getMusicColor(),
+                                                       Math.round(30f * AppState.get().transparencyUI / 255)));
+        }
+        zone.setBackground(fill);
+    }
+
+    /**
+     * A seek bar track of a given thickness, centred in the bar: the part passed in a colour, the
+     * rest in the same colour fainter.
+     */
+    private static LayerDrawable speedTrack(int color, int height) {
+        final GradientDrawable rest = new GradientDrawable();
+        rest.setColor(ColorUtils.setAlphaComponent(color, 100));
+        rest.setCornerRadius(height / 2f);
+        final GradientDrawable passed = new GradientDrawable();
+        passed.setColor(color);
+        passed.setCornerRadius(height / 2f);
+        final LayerDrawable track = new LayerDrawable(new Drawable[]{rest,
+                new ClipDrawable(passed, Gravity.LEFT, ClipDrawable.HORIZONTAL)});
+        track.setId(0, android.R.id.background);
+        track.setId(1, android.R.id.progress);
+        for (int i = 0; i < 2; i++) {
+            track.setLayerHeight(i, height);
+            track.setLayerGravity(i, Gravity.CENTER_VERTICAL | Gravity.FILL_HORIZONTAL);
+        }
+        return track;
+    }
+
+    private static final int FADE_MS = 250;
+
+    /** Fades a view to an alpha, from wherever it is, rather than setting it at once. */
+    private static void fadeTo(View view, float alpha) {
+        view.animate().cancel();
+        if (view.getAlpha() != alpha) {
+            view.animate().alpha(alpha).setDuration(FADE_MS).start();
+        }
+    }
+
+    /** Fades a view in to an alpha, or out and then away, rather than showing or hiding it at once. */
+    private static void fadeShow(View view, boolean show, float alpha) {
+        view.animate().cancel();
+        if (show) {
+            if (view.getVisibility() != View.VISIBLE) {
+                view.setAlpha(0f);
+                view.setVisibility(View.VISIBLE);
+            }
+            view.animate().alpha(alpha).setDuration(FADE_MS).start();
+        } else if (view.getVisibility() == View.VISIBLE) {
+            view.animate().alpha(0f).setDuration(FADE_MS).withEndAction(() -> {
+                view.setVisibility(View.GONE);
+                view.setAlpha(alpha);
+            }).start();
+        }
+    }
+
+    private static float musicButtonScale() {
+        switch (AppState.get().musicButtonSize) {
+            case AppState.MUSIC_BUTTON_SMALL:
+                return 0.8f;
+            case AppState.MUSIC_BUTTON_LARGE:
+                return 1.3f;
+            default:
+                return 1f;
+        }
+    }
+
+    /**
+     * Musician's name and close button stand on the page with no bar under them: each on a
+     * round of the mode's colour (the bar's until one is chosen), as see-through as the panels,
+     * answering a press; the page slider between them on the same round. On the bar, with the
+     * panels up, the name is ringed as well, in its text colour.
+     */
+    private void paintMusicButtons() {
+        lirbiLogo.setTextColor(MagicHelper.getTextOrIconColor());
+        final int ring = lirbiLogo.getCurrentTextColor();
+        musicClose.setImageTintList(ColorStateList.valueOf(ring));
+        final boolean onBar = AppState.get().isEditMode;
+        // The rounds are in the mode's colour, chosen in its settings - the bar's until one is
+        final int fill = ColorUtils.setAlphaComponent(MagicHelper.getMusicColor(), AppState.get().transparencyUI);
+        // On the bar the name is a ring only, unless a colour of its own was chosen: a round of
+        // the bar's colour would lay it twice
+        final boolean chosen = (AppState.get().isDayNotInvert ? AppState.get().musicColorDay
+                : AppState.get().musicColorNight) != 0;
+        lirbiLogo.setBackground(musicButton(GradientDrawable.RECTANGLE, onBar && !chosen ? Color.TRANSPARENT : fill,
+                                            onBar ? ring : Color.TRANSPARENT));
+        musicClose.setBackground(musicButton(GradientDrawable.OVAL, fill, Color.TRANSPARENT));
+        musicPage1.setBackground(musicButton(GradientDrawable.OVAL, fill, Color.TRANSPARENT));
+        musicPage1.setImageTintList(ColorStateList.valueOf(ring));
+        // Only ever on the bar, so ringed and filled like the name
+        musicSettings.setBackground(musicButton(GradientDrawable.OVAL, chosen ? fill : Color.TRANSPARENT, ring));
+        musicSettings.setImageTintList(ColorStateList.valueOf(ring));
+        musicSeekRow.setBackground(musicButton(GradientDrawable.RECTANGLE, fill, Color.TRANSPARENT));
+        musicCurrent.setTextColor(ring);
+        musicMax.setTextColor(ring);
+        musicSeekBar.setProgressTintList(ColorStateList.valueOf(ring));
+        musicSeekBar.setThumbTintList(ColorStateList.valueOf(ring));
+        musicSeekBar.setProgressBackgroundTintList(ColorStateList.valueOf(ring));
+    }
+
+    private static RippleDrawable musicButton(int shape, int color, int ring) {
+        final GradientDrawable fill = new GradientDrawable();
+        fill.setShape(shape);
+        fill.setColor(color);
+        if (ring != Color.TRANSPARENT) {
+            fill.setStroke(Dips.dpToPx(1), ring);
+        }
+        final GradientDrawable mask = new GradientDrawable();
+        mask.setShape(shape);
+        mask.setColor(Color.WHITE);
+        if (shape == GradientDrawable.RECTANGLE) {
+            fill.setCornerRadius(Dips.dpToPx(100));
+            mask.setCornerRadius(Dips.dpToPx(100));
+        }
+        return new RippleDrawable(ColorStateList.valueOf(Color.parseColor("#3c888888")), fill, mask);
+    }
 
     View.OnClickListener onLirbiLogoClick = new View.OnClickListener() {
 

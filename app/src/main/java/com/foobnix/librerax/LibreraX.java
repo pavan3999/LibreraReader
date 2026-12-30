@@ -6,7 +6,11 @@ import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
 import android.net.Uri;
+import android.os.Build;
 import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
@@ -37,12 +41,14 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -56,12 +62,24 @@ public class LibreraX {
     public static final String PACKAGE = "com.librerax";
     // The reader LibreraX keeps for itself is singleTask and answers at once with RESULT_CANCELED.
     public static final String READER_FOR_RESULT = "com.librerax.reader.ReaderForResultActivity";
+    // SHA-256 of the certificates LibreraX is signed with
+    private static final List<String> CERTIFICATES = Arrays.asList(
+            // the releases on GitHub
+            "dac40171841eafd7f40c1097eb648d69916b0809f28d2eae9092f63e64787624",
+            // Google Play signs the app with keys of its own, see App signing in the Play Console:
+            // the first key, which most installs still have, then the new one, which is two,
+            // the classical and the post-quantum
+            "2cc957cf6fbabe17147427e1be3fa243503cae12adb5ae379efc9a0048ca88cb",
+            "5a5f60750d4e743a433cae8fd063eebc3fd2c60dca64c3c84f93a3b181ef0877",
+            "92aceabb2a08f3700aeb63a44a8b25f63b0e806685ad7bb5413d90731ec1ee82");
     public static final String DOWNLOAD_URL_PLAY = "https://play.google.com/store/apps/details?id=" + PACKAGE;
     public static final String DOWNLOAD_URL_APP_STORE = "https://apps.apple.com/us/app/librerax/id6815773197";
     public static final String DOWNLOAD_URL_GITHUB = "https://github.com/foobnix/LibreraReader/releases";
 
     public static final String EXTRA_PERCENT = "librera.percent";
     public static final String EXTRA_PAGE_TEXT = "librera.pageText";
+    // LibreraX's own: the page to open on, 0-based; without a place it opens where it last was
+    public static final String EXTRA_PAGE = "page";
     // the foliate engine's CFI of the place, of Librera's own copy of the book: right to the paragraph
     public static final String EXTRA_CFI = "librera.cfi";
     // a JSON array of {text, p, pt, t}
@@ -91,17 +109,30 @@ public class LibreraX {
     // export names, granted to LibreraX with the intent so it can read books it has no access to
     public static final String EXPORT_BOOKS = "librera-books.json";
 
+    // The apps going away in favour of LibreraX, each told so on the notice at the top of its pages.
+    private static final List<String> RETIRED_FLAVORS =
+            Arrays.asList("ebooka", "pdf_classic", "pdf_v2", "tts_reader");
+    // Closed for this run of the app only: MainTabs2 clears it when the app is started again.
+    public static boolean migrateNoticeClosed;
+    // TEMPORARY: the notice is not shown for now; set back to true to show it again.
+    private static final boolean MIGRATE_NOTICE_ENABLED = false;
+
+    public static boolean isMigrateNotice() {
+        return MIGRATE_NOTICE_ENABLED && RETIRED_FLAVORS.contains(AppsConfig.FLAVOR) && !migrateNoticeClosed;
+    }
+
+    /** Takes the user to LibreraX: gets it, or, with it installed, hands this profile over to it. */
+    public static void migrate(Activity a) {
+        if (isInstalled(a)) {
+            exportTo(a);
+        } else {
+            Urls.open(a, downloadUrl());
+        }
+    }
+
     private static boolean isView(int mode) {
         return mode == AppState.READING_MODE_SCROLL || mode == AppState.READING_MODE_BOOK
                 || mode == AppState.READING_MODE_MUSICIAN;
-    }
-
-    // Called before readingMode becomes READING_MODE_LIBRERAX, which would lose the view in use.
-    public static void rememberView() {
-        final int mode = AppSP.get().readingMode;
-        if (isView(mode)) {
-            AppSP.get().libreraXView = mode;
-        }
     }
 
     public static String view() {
@@ -114,8 +145,6 @@ public class LibreraX {
 
     public static Class<?> readerClass() {
         switch (AppSP.get().readingMode) {
-            case AppState.READING_MODE_LIBRERAX:
-                return LibreraXActivity.class;
             case AppState.READING_MODE_BOOK:
                 return HorizontalViewActivity.class;
             default:
@@ -123,8 +152,53 @@ public class LibreraX {
         }
     }
 
+    /**
+     * Whether LibreraX itself is installed. Without it any app can take its package name, and
+     * would be handed the user's books, so the name alone is not enough.
+     */
     public static boolean isInstalled(Context c) {
-        return Apps.isPackageInstalled(PACKAGE, c);
+        return Apps.isPackageInstalled(PACKAGE, c) && isGenuine(c, PACKAGE);
+    }
+
+    /** Whether the app is signed as LibreraX is, or, for a build of one's own, as this app is. */
+    static boolean isGenuine(Context c, String packageName) {
+        try {
+            final PackageManager pm = c.getPackageManager();
+            if (pm.checkSignatures(c.getPackageName(), packageName) == PackageManager.SIGNATURE_MATCH) {
+                return true;
+            }
+            final MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            for (Signature signature : signatures(pm, packageName)) {
+                final StringBuilder sha256 = new StringBuilder();
+                for (byte b : digest.digest(signature.toByteArray())) {
+                    sha256.append(String.format(Locale.US, "%02x", b));
+                }
+                if (CERTIFICATES.contains(sha256.toString())) {
+                    return true;
+                }
+                LOG.d("LibreraX", "isGenuine", "not LibreraX's certificate", packageName, sha256);
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return false;
+    }
+
+    /** All the system has checked: with a key that was changed, the ones before it too. */
+    private static List<Signature> signatures(PackageManager pm, String packageName) throws Exception {
+        final List<Signature> out = new ArrayList<>(
+                Arrays.asList(pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES).signatures));
+        if (Build.VERSION.SDK_INT >= 28) {
+            final SigningInfo info =
+                    pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo;
+            if (info != null) {
+                out.addAll(Arrays.asList(info.getApkContentsSigners()));
+                if (!info.hasMultipleSigners()) {
+                    out.addAll(Arrays.asList(info.getSigningCertificateHistory()));
+                }
+            }
+        }
+        return out;
     }
 
     // percent > 0 opens the book at that place, else where it was left
@@ -328,6 +402,12 @@ public class LibreraX {
             for (String path : paths) {
                 final File book = new File(path);
                 if (!book.isFile()) {
+                    continue;
+                }
+                // The paths come from the profile, which lies on shared storage and is synced, and
+                // the provider covers the whole file system: a file of the app's own is no book
+                if (ExtUtils.isInAppDataDir(c, book)) {
+                    LOG.d("LibreraX", "zipProfile", "skip a private file", path);
                     continue;
                 }
                 try {

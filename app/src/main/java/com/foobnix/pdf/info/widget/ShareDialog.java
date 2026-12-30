@@ -1,12 +1,16 @@
 package com.foobnix.pdf.info.widget;
 
+import com.foobnix.drive.OpenBookSync;
+
 import static com.foobnix.android.utils.TxtUtils.iconText;
 
 import android.app.Activity;
+import android.content.Context;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.DialogInterface.OnDismissListener;
 import android.graphics.Color;
+import android.net.Uri;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.TextView;
@@ -16,11 +20,13 @@ import androidx.core.util.Pair;
 
 import com.foobnix.librerax.LibreraX;
 import com.foobnix.StringResponse;
+import com.foobnix.android.utils.ResultResponse;
 import com.foobnix.android.utils.BaseItemLayoutAdapter;
 import com.foobnix.android.utils.IO;
 import com.foobnix.android.utils.Keyboards;
 import com.foobnix.android.utils.LOG;
 import com.foobnix.dao2.FileMeta;
+import com.foobnix.dao2.FileMetaDao;
 import com.foobnix.drive.GFile;
 import com.foobnix.mobi.parser.IOUtils;
 import com.foobnix.model.AppBookmark;
@@ -50,6 +56,8 @@ import com.foobnix.pdf.info.wrapper.UITab;
 import com.foobnix.pdf.search.activity.HorizontalViewActivity;
 import com.foobnix.pdf.search.activity.msg.NotifyAllFragments;
 import com.foobnix.pdf.search.activity.msg.UpdateAllFragments;
+import com.foobnix.pdf.search.view.AsyncProgressResultToastTask;
+import com.foobnix.pdf.search.view.ProgressTask;
 import com.foobnix.sys.TempHolder;
 import com.foobnix.ui2.AppDB;
 import com.foobnix.ui2.FileMetaCore;
@@ -206,9 +214,10 @@ public class ShareDialog {
 
                         IOUtils.copyClose(input, output);
 
-                        fromFile.delete();
-                        AppDB.get()
-                             .delete(new FileMeta(fromFile.getPath()));
+                        if (fromFile.delete()) {
+                            AppData.get()
+                                   .moveBook(fromFile.getPath(), toFile.getPath());
+                        }
                         TempHolder.get().listHash++;
 
                         Toast.makeText(a, R.string.success, Toast.LENGTH_SHORT)
@@ -343,10 +352,22 @@ public class ShareDialog {
             items.add(iconText(a, "\uD834\uDD1E", R.string.add_to_playlist));
         }
 
-        final boolean isSyncronized = AppsConfig.IS_FDROID || Clouds.isLibreraSyncFile(file);
+        final boolean isSyncronized = Clouds.isLibreraSyncFile(file);
         if (!isSyncronized) {
             //items.add(a.getString(R.string.sync_book));
             items.add(iconText(a, "↻", R.string.sync_book));
+        }
+        // A synced book is taken out of the sync in the Library, not in the reader it is open in
+        final boolean canUnsync = isMainTabs && Clouds.isLibreraSyncFile(file);
+        if (canUnsync) {
+            items.add(iconText(a, "☁", R.string.remove_from_cloud));
+        }
+        // A synced book open in the reader: the place read here goes up now, and the place
+        // another device read comes down and is turned to
+        final boolean canSyncNow = isSyncronized && a instanceof OpenBookSync.Host
+                && AppSP.get().isEnableSync && GFile.isSignedIn(a);
+        if (canSyncNow) {
+            items.add(iconText(a, "↻", R.string.sync));
         }
 
         if (isMainTabs) {
@@ -368,7 +389,7 @@ public class ShareDialog {
                     AlertDialogs.editFileTxt(a, file, AppProfile.DOWNLOADS_DIR, new StringResponse() {
                         @Override public boolean onResultRecive(String string) {
                             if ((a instanceof HorizontalViewActivity || a instanceof VerticalViewActivity) && dc != null) {
-                                dc.onCloseActivityFinal(new Runnable() {
+                                dc.closeWithAnnotationsSaved(new Runnable() {
 
                                     @Override public void run() {
                                         ExtUtils.openFile(a, new FileMeta(string));
@@ -388,7 +409,7 @@ public class ShareDialog {
                 }
 
                 if (dc != null && (a instanceof HorizontalViewActivity || dc.isMusicianMode()) && which == i++) {
-                    dc.onCloseActivityFinal(new Runnable() {
+                    dc.closeWithAnnotationsSaved(new Runnable() {
 
                         @Override public void run() {
                             if (dc.isMusicianMode()) {
@@ -406,7 +427,7 @@ public class ShareDialog {
                 }
                 if (dc != null && (a instanceof VerticalViewActivity || dc.isMusicianMode()) && which == i++) {
                     if (dc != null) {
-                        dc.onCloseActivityFinal(new Runnable() {
+                        dc.closeWithAnnotationsSaved(new Runnable() {
 
                             @Override public void run() {
                                 if (dc.isMusicianMode()) {
@@ -422,17 +443,15 @@ public class ShareDialog {
                     }
                 }
                 if (dc != null && which == i++) {
-                    dc.onCloseActivityFinal(new Runnable() {
+                    dc.closeWithAnnotationsSaved(new Runnable() {
 
                         @Override public void run() {
-                            LibreraX.rememberView();
-                            AppSP.get().readingMode = AppState.READING_MODE_LIBRERAX;
-                            ExtUtils.showDocumentWithoutDialog(a, file, null);
+                            LibreraX.open(a, Uri.fromFile(file), 0f, null);
                         }
                     });
                 }
                 if (dc != null && dc.isMusicianMode() == false && which == i++) {
-                    dc.onCloseActivityFinal(new Runnable() {
+                    dc.closeWithAnnotationsSaved(new Runnable() {
 
                         @Override public void run() {
                             AppSP.get().readingMode = AppState.READING_MODE_MUSICIAN;
@@ -452,9 +471,15 @@ public class ShareDialog {
                     }
                     DialogSpeedRead.show(a, dc);
                 } else if (which == i++) {
-                    ExtUtils.openWith(a, file);
+                    withAnnotations(dc, file, f -> {
+                        ExtUtils.openWith(a, f);
+                        return false;
+                    });
                 } else if (which == i++) {
-                    ExtUtils.sendFileTo(a, file);
+                    withAnnotations(dc, file, f -> {
+                        ExtUtils.sendFileTo(a, f);
+                        return false;
+                    });
                 } else if (isMainTabs && canDelete && which == i++) {
                     FileInformationDialog.dialogDelete(a, file, onDeleteAction);
                 } else if (isMainTabs && canCopy && which == i++) {
@@ -511,50 +536,67 @@ public class ShareDialog {
                     DialogsPlaylist.showPlaylistsDialog(a, null, file);
                 } else if (!isSyncronized && which == i++) {
                     final File to = new File(AppProfile.SYNC_FOLDER_BOOKS, file.getName());
-                    boolean result = IO.copyFile(file, to);
-                    if (result && AppSP.get().isEnableSync) {
+                    // A book of hundreds of megabytes, or a slow card: not on the main thread (ANR, 10.2.51)
+                    new ProgressTask<Boolean>() {
+                        @Override public Context getContext() {
+                            return a;
+                        }
 
-                        AppDB.get()
-                             .setIsSearchBook(file.getPath(), false);
-                        FileMetaCore.createMetaIfNeed(to.getPath(), true);
+                        @Override protected Boolean doInBackground(Object... params) {
+                            boolean result = IO.copyFile(file, to);
+                            if (result && AppSP.get().isEnableSync) {
 
-                        //String tags = TagData.getTags(file.getPath());
-                        //TagData.saveTags(to.getPath(), tags);
+                                AppDB.get()
+                                     .setIsSearchBook(file.getPath(), false);
+                                FileMetaCore.createMetaIfNeed(to.getPath(), true);
 
-                        boolean isRecent = AppData.contains(AppData.get()
-                                                                   .getAllRecent(false), file.getPath());
-                        LOG.d("isRecent", isRecent, file.getPath());
+                                //String tags = TagData.getTags(file.getPath());
+                                //TagData.saveTags(to.getPath(), tags);
 
-                        if (isRecent) {
-                            AppData.get()
-                                   .removeRecent(new FileMeta(file.getPath()));
+                                boolean isRecent = AppData.contains(AppData.get()
+                                                                           .getAllRecent(false), file.getPath());
+                                LOG.d("isRecent", isRecent, file.getPath());
 
-                            final FileMeta load = AppDB.get()
-                                                       .load(file.getPath());
-                            if (load != null && load.getIsRecentTime() != null) {
-                                AppData.get()
-                                       .addRecent(new SimpleMeta(to.getPath(), load.getIsRecentTime()));
-                            } else {
-                                AppData.get()
-                                       .addRecent(new SimpleMeta(to.getPath()));
+                                if (isRecent) {
+                                    AppData.get()
+                                           .removeRecent(new FileMeta(file.getPath()));
+
+                                    final FileMeta load = AppDB.get()
+                                                               .load(file.getPath());
+                                    if (load != null && load.getIsRecentTime() != null) {
+                                        AppData.get()
+                                               .addRecent(new SimpleMeta(to.getPath(), load.getIsRecentTime()));
+                                    } else {
+                                        AppData.get()
+                                               .addRecent(new SimpleMeta(to.getPath()));
+                                    }
+                                }
+
+                                final List<AppBookmark> bookmarks = BookmarksData.get()
+                                                                                 .getBookmarksByBook(file.getPath());
+                                for (AppBookmark appBookmark : bookmarks) {
+                                    appBookmark.path = MyPath.toRelative(to.getPath());
+                                    BookmarksData.get()
+                                                 .add(appBookmark);
+                                }
                             }
+                            return result;
                         }
 
-                        final List<AppBookmark> bookmarks = BookmarksData.get()
-                                                                         .getBookmarksByBook(file.getPath());
-                        for (AppBookmark appBookmark : bookmarks) {
-                            appBookmark.path = MyPath.toRelative(to.getPath());
-                            BookmarksData.get()
-                                         .add(appBookmark);
+                        @Override protected void onPostExecute(Boolean result) {
+                            if (result && AppSP.get().isEnableSync) {
+                                GFile.runSyncService(a);
+                            }
+                            TempHolder.listHash++;
+                            EventBus.getDefault()
+                                    .post(new UpdateAllFragments());
                         }
+                    }.execute();
 
-                        GFile.runSyncService(a);
-                    }
-
-                    TempHolder.listHash++;
-                    EventBus.getDefault()
-                            .post(new UpdateAllFragments());
-
+                } else if (canUnsync && which == i++) {
+                    removeFromCloud(a, file);
+                } else if (canSyncNow && which == i++) {
+                    ((OpenBookSync.Host) a).getOpenBookSync().syncNow();
                 } else if (isMainTabs && which == i++) {
                     SharedBooks.deleteProgress(file.getPath());
                     EventBus.getDefault()
@@ -585,6 +627,133 @@ public class ShareDialog {
 //        menu.getMenu(R.drawable.glyphicons_2_book_open, R.string.open_with, () -> ExtUtils.openPDFInTextReflow(a, file, page + 1, dc));
 //
 //        menu.show();
+    }
+
+    /**
+     * Takes a synced book out of the sync, the way Sync put it in. Sync copied the book into the
+     * sync folder and hid the file it came from; here that file comes back to the Library, or, if
+     * it is gone, the book is copied out to Downloads. The recent entry, the bookmarks and the
+     * star go over to it; the progress is kept by file name, so the name is kept too. The synced
+     * copy is deleted here and trashed on Drive, so the other devices drop it on their next sync.
+     */
+    private static void removeFromCloud(final Activity a, final File file) {
+        final File synced = Clouds.isLibreraSyncRootFolder(file.getPath())
+                ? file : new File(AppProfile.SYNC_FOLDER_BOOKS, file.getName());
+        AlertDialogs.showDialog(a, a.getString(R.string.remove_from_cloud_confirm), a.getString(R.string.remove_from_cloud), () ->
+                new AsyncProgressResultToastTask(a, result -> {
+                    if (result) {
+                        GFile.runSyncService(a);
+                    }
+                    TempHolder.listHash++;
+                    EventBus.getDefault()
+                            .post(new UpdateAllFragments());
+                    return false;
+                }) {
+                    @Override protected Boolean doInBackground(Object... objects) {
+                        try {
+                            return unsync(synced);
+                        } catch (Exception e) {
+                            LOG.e(e);
+                            return false;
+                        }
+                    }
+                }.execute());
+    }
+
+    static boolean unsync(final File synced) throws java.io.IOException {
+        if (!synced.isFile()) {
+            return false;
+        }
+        File local = findUnsyncedCopy(synced);
+        if (local == null) {
+            local = new File(AppProfile.DOWNLOADS_DIR, synced.getName());
+            if (local.exists() && !IO.sameContent(local, synced)) {
+                // Another file of that name is there already: the book goes beside it
+                final String name = synced.getName();
+                final int dot = name.lastIndexOf('.');
+                final String base = dot > 0 ? name.substring(0, dot) : name;
+                final String ext = dot > 0 ? name.substring(dot) : "";
+                for (int n = 1; local.exists(); n++) {
+                    local = new File(AppProfile.DOWNLOADS_DIR, base + " (" + n + ")" + ext);
+                }
+            }
+            if (!local.exists() && !IO.copyFile(synced, local)) {
+                return false;
+            }
+        }
+        LOG.d("removeFromCloud", synced.getPath(), "->", local.getPath());
+        FileMetaCore.createMetaIfNeed(local.getPath(), true);
+        AppDB.get()
+             .setIsSearchBook(local.getPath(), true);
+
+        final FileMeta meta = AppDB.get()
+                                   .load(synced.getPath());
+        if (meta != null && meta.getIsRecentTime() != null
+                && AppData.contains(AppData.get().getAllRecent(false), synced.getPath())) {
+            AppData.get()
+                   .addRecent(new SimpleMeta(local.getPath(), meta.getIsRecentTime()));
+        }
+        if (meta != null && Boolean.TRUE.equals(meta.getIsStar())) {
+            AppData.get()
+                   .addFavorite(new SimpleMeta(local.getPath()));
+        }
+        for (AppBookmark bookmark : BookmarksData.get()
+                                                 .getBookmarksByBook(synced.getPath())) {
+            bookmark.path = MyPath.toRelative(local.getPath());
+            BookmarksData.get()
+                         .add(bookmark);
+        }
+
+        AppData.get()
+               .removeRecent(new FileMeta(synced.getPath()));
+        AppData.get()
+               .removeFavorite(synced.getPath());
+        AppDB.get()
+             .deleteBy(synced.getPath());
+        synced.delete();
+        // Recorded before it is tried, so a sync later still trashes it on Drive
+        GFile.deleteRemoteFile(synced);
+        return true;
+    }
+
+    /**
+     * The file a synced book was copied from, if it is still there: Sync hid it from the Library,
+     * so it is a hidden book of the same name outside the sync folder - and with the same content:
+     * another book of that name and size was taken for it, and the only copy of this one deleted.
+     */
+    private static File findUnsyncedCopy(final File synced) {
+        try {
+            for (FileMeta meta : AppDB.get()
+                                      .getDao()
+                                      .queryBuilder()
+                                      .where(FileMetaDao.Properties.Path.like("%/" + synced.getName()))
+                                      .list()) {
+                final String path = meta.getPath();
+                if (path == null || Clouds.isLibreraSyncRootFolder(path) || !synced.getName()
+                                                                                   .equals(ExtUtils.getFileName(path))) {
+                    continue;
+                }
+                final File f = new File(path);
+                if (f.isFile() && IO.sameContent(f, synced)) {
+                    return f;
+                }
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return null;
+    }
+
+    /**
+     * The open book goes out with the annotations drawn on it: they are written first, or asked
+     * about, as on closing it. Another book goes as it is.
+     */
+    private static void withAnnotations(final DocumentController dc, final File file, final ResultResponse<File> send) {
+        if (dc != null && file != null && file.equals(dc.getCurrentBook())) {
+            dc.withAnnotationsSaved(send);
+        } else {
+            send.onResultRecive(file);
+        }
     }
 
     public static void showAddToCloudDialog(final Activity a, final File file) {

@@ -23,6 +23,7 @@ import com.foobnix.model.AppState;
 import com.foobnix.pdf.info.Android6;
 import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.pdf.info.wrapper.MagicHelper;
+import com.foobnix.tts.StreamPlaylist;
 import com.foobnix.ui2.AppDB;
 import com.foobnix.ui2.FileMetaCore;
 
@@ -68,6 +69,9 @@ public class BookCSS {
      */
     public static final String DEFAULT_FONT = TIMES_NEW_ROMAN;
 
+    /** The new reader's font, shipped in assets/fonts and copied out by FontExtractor. */
+    public static final String BUNDLED_FONT = "Literata";
+
     public static final String LINKCOLOR_DAYS = "#001BA5, #9F0600" + "," + LINK_COLOR_UNIVERSAL;
     public static final String LINKCOLOR_NIGHTS = "#7494B2, #B99D83" + "," + LINK_COLOR_UNIVERSAL;
     private static final Object TAG = "BookCSS";
@@ -90,7 +94,7 @@ public class BookCSS {
     public String syncOneDrivePath = new File(AppProfile.DOWNLOADS_DIR, "Librera/" + LIBRERA_CLOUD_ONEDRIVE).getPath();
     public String dictPath;
     public String fontFolder;
-    public volatile int fontSizeSp = Dips.isXLargeScreen() ? 24 : 20;
+    public volatile int fontSizeSp = Dips.isXLargeScreen() ? 24 : 17;
 
     /**
      * foliate-js keeps a font size and page margins of its own: it lays a page out differently
@@ -108,7 +112,7 @@ public class BookCSS {
     public int lineHeight12Foliate = FOLIATE_LINE_HEIGHT;
 
     public static final int FOLIATE_LINE_HEIGHT = 15;
-    public static final int FOLIATE_FONT_SIZE = 20;
+    public static final int FOLIATE_FONT_SIZE = 17;
     public static final int FOLIATE_MARGIN_TOP = 6;
     public static final int FOLIATE_MARGIN_BOTTOM = 4;
     public static final int FOLIATE_MARGIN_SIDE = 5;
@@ -186,10 +190,16 @@ public class BookCSS {
     }
     public float appFontScale = 1.0f;
     public String mp3BookPathJson;
+    /** The music file chosen for each book, by its path; kept when the player stops, apart from the radio. */
+    @IgnoreHashCode
+    public String mp3FileJson;
+    /** The radio station chosen for each book, by its path; kept when the player stops, apart from the music file. */
+    @IgnoreHashCode
+    public String radioJson;
     public String dirLastPath;
     public String pathSAF = "";
     public boolean isSyncWifiOnly;
-    public boolean isSyncPullToRefresh = true;
+    public boolean isSyncPullToRefresh = false; // the Sync tab has its own button
     public boolean isSyncAnimation = true;
     public int documentStyle = STYLES_DOC_AND_USER;
     public int marginTop;
@@ -229,6 +239,11 @@ public class BookCSS {
     public String userStyleCss = MUPDF_FZ_VERSION.equals(MUPDF_1_11) ? "app-Librera.css" : "app-Librera-Tables.css";
     private String lastBookPathCache = "";
     private String trackPathCache;
+
+    /** A variable font holding every weight of the upright face: the family's regular. */
+    private static boolean isUprightVariable(String lowerName) {
+        return lowerName.contains("variablefont") && !lowerName.contains("italic");
+    }
 
     public static String filterFontName(String fontName) {
         if (!fontName.contains(".")) {
@@ -280,6 +295,39 @@ public class BookCSS {
 
         trackPathCache = track;
         lastBookPathCache = AppSP.get().lastBookPath;
+
+        // The track in use is cleared when the player stops; what was chosen is kept, the music
+        // file and the station each on its own, so choosing one does not lose the other.
+        if (TxtUtils.isNotEmpty(track)) {
+            if (StreamPlaylist.isStream(track)) {
+                radioJson = putForBook(radioJson, track);
+            } else {
+                mp3FileJson = putForBook(mp3FileJson, track);
+            }
+        }
+    }
+
+    /** The music file chosen last for the book open, or "". */
+    public String mp3FileGet() {
+        return getForBook(mp3FileJson);
+    }
+
+    /** The radio station chosen last for the book open, or "". */
+    public String radioGet() {
+        return getForBook(radioJson);
+    }
+
+    private static String putForBook(String json, String value) {
+        final LinkedJSONObject obj = json == null ? new LinkedJSONObject() : new LinkedJSONObject(json);
+        obj.put(AppSP.get().lastBookPath, value);
+        return obj.toString();
+    }
+
+    private static String getForBook(String json) {
+        if (json == null) {
+            return "";
+        }
+        return new LinkedJSONObject(json).optString(AppSP.get().lastBookPath);
     }
 
     public String mp3BookPathGet() {
@@ -303,6 +351,37 @@ public class BookCSS {
         }
     }
 
+    /**
+     * The font the app ships with: Literata, as four static fonts - regular, italic, bold and
+     * bold italic - cut from its variable fonts, each with its whole Cyrillic. MuPDF draws a
+     * variable font only at its default weight and makes bold up itself.
+     */
+    private static String bundledFont(String style) {
+        return new File(AppProfile.syncFontFolder, BUNDLED_FONT + "-" + style + ".ttf").getPath();
+    }
+
+    /** Names the upright and italic Literata had for a while, as variable fonts. */
+    private static final String[][] BUNDLED_FONT_RENAMED = {
+            {BUNDLED_FONT + "-VariableFont_opsz,wght.ttf", "Regular"},
+            {BUNDLED_FONT + "-Italic-VariableFont_opsz,wght.ttf", "Italic"}};
+
+    /** Settings that name the Literata files by those names name the static fonts again. */
+    private void renameBundledFonts() {
+        for (String[] renamed : BUNDLED_FONT_RENAMED) {
+            final String now = bundledFont(renamed[1]);
+            normalFont = renamedFont(normalFont, renamed[0], now);
+            boldFont = renamedFont(boldFont, renamed[0], now);
+            italicFont = renamedFont(italicFont, renamed[0], now);
+            boldItalicFont = renamedFont(boldItalicFont, renamed[0], now);
+            headersFont = renamedFont(headersFont, renamed[0], now);
+            capitalFont = renamedFont(capitalFont, renamed[0], now);
+        }
+    }
+
+    private static String renamedFont(String font, String oldName, String now) {
+        return font != null && font.endsWith("/" + oldName) ? now : font;
+    }
+
     public void resetToDefault(Context c) {
         textAlign = TEXT_ALIGN_JUSTIFY;
 
@@ -319,7 +398,7 @@ public class BookCSS {
 
         emptyLine = 1;
 
-        lineHeight12 = 14;
+        lineHeight12 = 15;
         lineHeight12Foliate = FOLIATE_LINE_HEIGHT;
         paragraphHeight = 1;
         textIndent = 10;
@@ -327,13 +406,13 @@ public class BookCSS {
 
         fontFolder = AppProfile.syncFontFolder.getPath();
         downlodsPath = new File(AppProfile.DOWNLOADS_DIR, "Librera").getPath();
-        displayFontName = DEFAULT_FONT;
-        normalFont = DEFAULT_FONT;
-        boldFont = DEFAULT_FONT;
-        italicFont = DEFAULT_FONT;
-        boldItalicFont = DEFAULT_FONT;
-        headersFont = DEFAULT_FONT;
-        capitalFont = DEFAULT_FONT;
+        displayFontName = BUNDLED_FONT + ".ttf";
+        normalFont = bundledFont("Regular");
+        boldFont = bundledFont("Bold");
+        italicFont = bundledFont("Italic");
+        boldItalicFont = bundledFont("BoldItalic");
+        headersFont = boldFont;
+        capitalFont = normalFont;
 
         documentStyle = STYLES_DOC_AND_USER;
         isAutoHypens = true;
@@ -519,6 +598,8 @@ public class BookCSS {
             }
         }
         instance.pathSAF = storages;
+        instance.keepFontsReadable();
+        instance.renameBundledFonts();
 
         try {
             // No list at all is a profile that has never had one; an empty one, a user who took
@@ -622,7 +703,8 @@ public class BookCSS {
 
             if (fontName.startsWith(dispalyName) || fontName.equals(dispalyName)) {
 
-                if (fontName.equals(dispalyName) || fontName.contains("regular") || fontName.contains("normal") || fontName.contains("light") || fontName.contains("medium") || fontName.endsWith("me")) {
+                if (fontName.equals(dispalyName) || fontName.contains("regular") || fontName.contains("normal") || fontName.contains("light") || fontName.contains("medium") || fontName.endsWith("me")
+                        || isUprightVariable(fontName)) {
                     if (!fontName.contains("regularitalic")) {
                         normalFont = capitalFont = fullName;
                     }
@@ -641,6 +723,36 @@ public class BookCSS {
         }
         LOG.d("resetAll 2", normalFont);
 
+    }
+
+    /**
+     * The font folder is saved as a path, and it can be one this install may not read: fonts put
+     * in Download/Librera by an earlier install belong to that install, so without the permission
+     * to all files the folder lists as empty, and the fonts drop out of the list and the book. The
+     * app copies its fonts to its own folder as it starts, so that one takes over.
+     */
+    private void keepFontsReadable() {
+        if (AppProfile.syncFontFolder == null || TxtUtils.isEmpty(fontFolder)) {
+            return;
+        }
+        final String own = AppProfile.syncFontFolder.getPath();
+        if (own.equals(fontFolder) || !getAllFontsFromFolder(fontFolder).isEmpty()) {
+            return;
+        }
+        LOG.d("keepFontsReadable", fontFolder, own);
+        final String was = fontFolder;
+        fontFolder = own;
+        normalFont = inFontFolder(normalFont, was);
+        boldFont = inFontFolder(boldFont, was);
+        boldItalicFont = inFontFolder(boldItalicFont, was);
+        italicFont = inFontFolder(italicFont, was);
+        headersFont = inFontFolder(headersFont, was);
+        capitalFont = inFontFolder(capitalFont, was);
+    }
+
+    /** The same font in {@link #fontFolder}, for a path that was in the folder before it. */
+    private String inFontFolder(final String font, final String was) {
+        return font != null && font.startsWith(was + "/") ? fontFolder + font.substring(was.length()) : font;
     }
 
     public List<String> getAllFonts() {
@@ -739,7 +851,8 @@ public class BookCSS {
                             fontNameDisplay = fontNameDisplay.replace(".ttf", "").replace(".otf", "").trim().toLowerCase(Locale.US);
 
                             if (font.startsWith(fontNameDisplay)) {
-                                if (font.equals(fontNameDisplay) || font.contains("regular") || font.contains("normal") || font.contains("light") || font.contains("medium") || font.endsWith("me")) {
+                                if (font.equals(fontNameDisplay) || font.contains("regular") || font.contains("normal") || font.contains("light") || font.contains("medium") || font.endsWith("me")
+                                        || isUprightVariable(font)) {
                                     e.normalFont = path + "/" + fontInit;
                                     break;
                                 }
@@ -841,8 +954,68 @@ public class BookCSS {
         return "initial";
     }
 
+    /**
+     * What a book's own <code>text-align:justify</code> is to be read as, or <code>null</code> to
+     * leave it. Most books justify their paragraphs by a class or a style attribute, which
+     * outweighs the rule the alignment setting makes, so any other alignment did nothing in them.
+     * Each engine replaces just the justify; what a book centres or sets right stays as it is.
+     */
+    public String justifyAs() {
+        return documentStyle == STYLES_ONLY_DOC || textAlign == TEXT_ALIGN_JUSTIFY
+                ? null : getTextAlignConst(textAlign);
+    }
+
     public String toCssString() {
         return toCssString("");
+    }
+
+    // Whether a book carries font files of its own, by path, size and date
+    private static final java.util.Map<String, Boolean> EMBEDS_FONTS = new java.util.HashMap<>();
+
+    /**
+     * Whether a book carries font files of its own. A book that only names fonts - "Times New
+     * Roman", Verdana - names fonts the phone does not have, which come out as the plain serif
+     * or sans; one that brings its own may need them, for its script or its look. Unknown - no
+     * file to look into - counts as bringing them, and keeps the book's fonts as before.
+     */
+    public static boolean bookEmbedsFonts(String path) {
+        if (TxtUtils.isEmpty(path)) {
+            return true;
+        }
+        final File file = new File(path);
+        if (!file.isFile()) {
+            return true;
+        }
+        final String key = path + "|" + file.length() + "|" + file.lastModified();
+        synchronized (EMBEDS_FONTS) {
+            final Boolean known = EMBEDS_FONTS.get(key);
+            if (known != null) {
+                return known;
+            }
+        }
+        boolean embeds = false;
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(file)) {
+            final java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                final String name = entries.nextElement().getName().toLowerCase(java.util.Locale.US);
+                if (name.endsWith(".ttf") || name.endsWith(".otf") || name.endsWith(".woff") || name.endsWith(".woff2")) {
+                    embeds = true;
+                    break;
+                }
+            }
+        } catch (Exception e) {
+            // Not an archive - FB2, HTML, text: a book of that kind brings no fonts
+            embeds = false;
+        }
+        synchronized (EMBEDS_FONTS) {
+            EMBEDS_FONTS.put(key, embeds);
+        }
+        return embeds;
+    }
+
+    /** A rule of the font chosen, made to win over the book's where it is to. */
+    private static String fontRule(String input, boolean wins) {
+        return wins ? input.replace(";", " !important;") : input;
     }
 
     public String important(String input) {
@@ -880,6 +1053,10 @@ public class BookCSS {
         lineHeight12 = Math.max(10, lineHeight12);
         lineHeight12Foliate = Math.max(10, lineHeight12Foliate);
         final int lineHeight = lineHeight(foliate);
+        // The font chosen wins over the book's: always with the user's styles alone, and with the
+        // book's and the user's together over fonts the book only names, not ones it brings
+        final boolean userFontWins = documentStyle == STYLES_ONLY_USER
+                || documentStyle == STYLES_DOC_AND_USER && !bookEmbedsFonts(path);
 
         StringBuilder builder = new StringBuilder();
 
@@ -906,6 +1083,12 @@ public class BookCSS {
         builder.append("documentStyle" + documentStyle + "{}");
         builder.append("isAutoHypens1" + isAutoHypens + AppSP.get().hypenLang + "{}");
 
+        if (justifyAs() != null) {
+            // Read by MuPDF (justify_as in html-parse.c); it matches no element. It also makes
+            // the layouts saved before for this alignment count as another stylesheet's.
+            builder.append("justify-as-" + justifyAs() + "{}");
+        }
+
         if(AppSP.get().isRTL){
             builder.append("html {direction:rtl}");
         }
@@ -929,6 +1112,15 @@ public class BookCSS {
         builder.append("margin:0 !important;");
         builder.append("padding:0 !important;");
         builder.append("}");
+
+        // In day mode the page is the page colour whatever the book paints under its words, as
+        // it is at night in the night colours: a cover page set on black, say, is otherwise a
+        // black sheet round the picture, in every theme.
+        if (AppState.get().isDayNotInvert) {
+            builder.append("html, body, div, p, span, section, article {");
+            builder.append(String.format("background-color:%s !important;", backgroundColor));
+            builder.append("}");
+        }
 
         if (documentStyle == STYLES_DOC_AND_USER || documentStyle == STYLES_ONLY_USER) {
 
@@ -967,18 +1159,22 @@ public class BookCSS {
                 builder.append(String.format("color:%s !important;", textColor));
             }
             //always important
-            builder.append(String.format("line-height:%s !important;", em(lineHeight)));
             builder.append(String.format("text-indent:%s !important;", em(textIndent)));
+            // Not important: that would flatten the titles and verses a book centres as well. A
+            // book's own justify, which outweighs this, is handled by justifyAs()
             builder.append(String.format("text-align:%s;", getTextAlignConst(textAlign)));
 
             if (isUrlFont(normalFont)) {
-                builder.append(important("font-family:'my';"));
+                builder.append(fontRule("font-family:'my';", userFontWins));
             } else {
-                builder.append(important("font-family:'" + normalFont + "';"));
+                builder.append(fontRule("font-family:'" + normalFont + "';", userFontWins));
             }
 
             builder.append("}");
             // </P> end
+            // Not on span: an em there is the span's own, so a drop cap at font-size:4em would get
+            // a line four times as tall, and the book's own line-height for it would lose
+            builder.append(String.format("body, div, p{line-height:%s !important;}", em(lineHeight)));
             builder.append("sub, sup{");
             builder.append(String.format("line-height:%s !important;", em(lineHeight)));
             builder.append("}");
@@ -1013,14 +1209,14 @@ public class BookCSS {
 
             if (isUrlFont(headersFont)) {
                 builder.append("@font-face {font-family:'myHeader'; src:url('" + headersFont + "');}");
-                builder.append(important("h1,h2,h3,h4,h5,h6 {font-weight:normal; font-family:'myHeader';}"));
-                builder.append(important("title,title>p,title>p>strong {font-weight:normal; font-family:'myHeader';}"));
-                builder.append(important("subtitle {font-weight:normal; font-family:'myHeader';}"));
+                builder.append(fontRule("h1,h2,h3,h4,h5,h6 {font-weight:normal; font-family:'myHeader';}", userFontWins));
+                builder.append(fontRule("title,title>p,title>p>strong {font-weight:normal; font-family:'myHeader';}", userFontWins));
+                builder.append(fontRule("subtitle {font-weight:normal; font-family:'myHeader';}", userFontWins));
 
             } else {
-                builder.append(important("h1,h2,h3,h4,h5,h6 {font-weight:bold; font-family:'" + headersFont + "';}"));
-                builder.append(important("title,title>p,title>p>strong {font-weight:bold; font-family:'" + headersFont + "';}"));
-                builder.append(important("subtitle, subtitle>p {font-weight:bold; font-family:'" + headersFont + "';}"));
+                builder.append(fontRule("h1,h2,h3,h4,h5,h6 {font-weight:bold; font-family:'" + headersFont + "';}", userFontWins));
+                builder.append(fontRule("title,title>p,title>p>strong {font-weight:bold; font-family:'" + headersFont + "';}", userFontWins));
+                builder.append(fontRule("subtitle, subtitle>p {font-weight:bold; font-family:'" + headersFont + "';}", userFontWins));
             }
 
             builder.append(customCSS2.replace("\n", ""));

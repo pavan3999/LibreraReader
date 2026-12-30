@@ -18,8 +18,10 @@ import android.content.pm.ServiceInfo;
 import android.content.res.AssetFileDescriptor;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
+import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioManager.OnAudioFocusChangeListener;
+import android.media.AudioTrack;
 import android.media.MediaPlayer;
 import android.os.Build;
 import android.os.IBinder;
@@ -31,6 +33,8 @@ import android.speech.tts.TextToSpeech.OnUtteranceCompletedListener;
 import android.speech.tts.UtteranceProgressListener;
 import android.graphics.Bitmap;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.support.v4.media.MediaBrowserCompat;
 import android.support.v4.media.MediaDescriptionCompat;
 import android.support.v4.media.MediaMetadataCompat;
@@ -49,6 +53,7 @@ import com.foobnix.LibreraApp;
 import com.foobnix.android.utils.Apps;
 import com.foobnix.android.utils.LOG;
 import com.foobnix.android.utils.TxtUtils;
+import com.foobnix.pdf.info.AppsConfig;
 import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.ui2.AppDB;
 import com.foobnix.pdf.info.IMG;
@@ -56,6 +61,7 @@ import com.foobnix.dao2.FileMeta;
 import com.foobnix.android.utils.Vibro;
 import com.foobnix.model.AppBook;
 import com.foobnix.model.AppData;
+import org.ebookdroid.droids.mupdf.codec.TextWord;
 import org.ebookdroid.common.settings.SettingsManager;
 import com.foobnix.model.AppProfile;
 import com.foobnix.model.AppSP;
@@ -67,8 +73,10 @@ import com.foobnix.sys.ImageExtractor;
 import com.foobnix.sys.TempHolder;
 
 import org.ebookdroid.common.settings.books.SharedBooks;
+import org.ebookdroid.core.codec.AbstractCodecContext;
 import org.ebookdroid.core.codec.CodecDocument;
 import org.ebookdroid.core.codec.CodecPage;
+import org.ebookdroid.droids.foliate.codec.FoliateDocument;
 import org.greenrobot.eventbus.EventBus;
 
 import java.io.IOException;
@@ -77,10 +85,13 @@ import androidx.media.MediaBrowserServiceCompat;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 @TargetApi(Build.VERSION_CODES.O) public class TTSService extends MediaBrowserServiceCompat {
     public static final String EXTRA_PATH = "EXTRA_PATH";
     public static final String EXTRA_ANCHOR = "EXTRA_ANCHOR";
+    public static final String EXTRA_ANCHOR_OCCURRENCE = "EXTRA_ANCHOR_OCCURRENCE";
     public static final String EXTRA_INT = "INT";
     private static final String TAG = "TTSService";
     public static String ACTION_PLAY_CURRENT_PAGE = "ACTION_PLAY_CURRENT_PAGE";
@@ -177,7 +188,13 @@ import java.util.List;
     volatile boolean isStartForeground = false;
     CodecDocument cache;
     String path;
-    int wh;
+    String layout;
+    // Only the page asked for last is spoken, when a page's text comes back from another thread
+    volatile int playRequest;
+    // Opening a book lays all of it out, which on a big one takes long enough for Android to call
+    // the app not responding. Not the shared single executor: the reader renders its pages there.
+    final ExecutorService bookExecutor = Executors.newSingleThreadExecutor();
+    final Handler mainHandler = new Handler(Looper.getMainLooper());
     int emptyPageCount = 0;
     final OnAudioFocusChangeListener listener = new OnAudioFocusChangeListener() {
         @Override public void onAudioFocusChange(int focusChange) {
@@ -186,9 +203,8 @@ import java.util.List;
                 return;
             }
 
-            if (!AppState.get().stopReadingOnCall) {
-                return;
-            }
+            // Reading pauses for a call or another app's sound, as a music player does: the focus
+            // is only taken when the voice is not to mix with other apps (requestAudioFocus).
             if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
                 LOG.d("Ingore Duck");
                 return;
@@ -231,9 +247,22 @@ import java.util.List;
         LOG.d(TAG, "Create constructor");
     }
 
+    /**
+     * A button on the home screen. The app is in the background there, where Android refuses to
+     * start a plain service, so it has to be a foreground one - which onStartCommand makes it on
+     * its first line, whatever the action.
+     */
+    public static PendingIntent widgetIntent(Context context, String action) {
+        final Intent intent = new Intent(action, null, context, TTSService.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return PendingIntent.getForegroundService(context, 0, intent, PendingIntent.FLAG_IMMUTABLE);
+        }
+        return PendingIntent.getService(context, 0, intent, PendingIntent.FLAG_IMMUTABLE);
+    }
+
     public static void playLastBook() {
-        playBookPage(AppSP.get().lastBookPage, AppSP.get().lastBookPath, "", AppSP.get().lastBookWidth,
-                AppSP.get().lastBookHeight, AppSP.get().lastFontSize, AppSP.get().lastBookTitle);
+        playBookPage(AppSP.get().lastBookPage, AppSP.get().lastBookPageCount, AppSP.get().lastBookPath, "",
+                AppSP.get().lastBookWidth, AppSP.get().lastBookHeight, AppSP.get().lastFontSize, AppSP.get().lastBookTitle);
     }
 
     public static void updateTimer() {
@@ -253,33 +282,20 @@ import java.util.List;
         a.startActivity(intent);
     }
 
-    private static void openNotificationSettings(Context context) {
-        try {
-            Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
-            intent.putExtra(Settings.EXTRA_APP_PACKAGE, context.getPackageName());
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            context.startActivity(intent);
-        } catch (Exception e) {
-            LOG.e(e);
-        }
-    }
+    /** Whether the notification permission was asked for in this run of the app. */
+    private static boolean notificationsAsked;
 
     public static boolean isTTSGranted(Context context) {
-        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context,
-                Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-
-            final Activity activity = context instanceof Activity ? (Activity) context : null;
-
-            if (activity == null) {
-                openNotificationSettings(context);
-            } else if (ActivityCompat.shouldShowRequestPermissionRationale(activity,
-                    Manifest.permission.POST_NOTIFICATIONS)) {
-                openNotificationSettings(context);
-            } else {
-                ActivityCompat.requestPermissions(activity,
-                        new String[]{Manifest.permission.POST_NOTIFICATIONS}, 11);
-            }
-            return false;
+        // Reading aloud does not need the notification permission: the player's notification is
+        // a media one, which Android 13+ shows without it. Waiting for it left a play press -
+        // a headset key above all - doing nothing at all. It is asked for once, on a screen,
+        // and reading starts whatever the answer.
+        if (Build.VERSION.SDK_INT >= 33 && !notificationsAsked && context instanceof Activity
+                && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            notificationsAsked = true;
+            ActivityCompat.requestPermissions((Activity) context,
+                    new String[]{Manifest.permission.POST_NOTIFICATIONS}, 11);
         }
         if (TTSEngine.get()
                      .hasUnknownLanguage()) {
@@ -307,8 +323,8 @@ import java.util.List;
             }
         } else {
             if (controller != null) {
-                TTSService.playBookPage(controller.getCurentPageFirst1() - 1, controller.getCurrentBook()
-                                                                                        .getPath(), "",
+                TTSService.playBookPage(controller.getCurentPageFirst1() - 1, controller.getPageCount(),
+                        controller.getCurrentBook().getPath(), "",
                         controller.getBookWidth(), controller.getBookHeight(), BookCSS.get().fontSizeSp,
                         controller.getTitle());
             }
@@ -316,8 +332,19 @@ import java.util.List;
     }
 
     @TargetApi(26)
-    public static void playBookPage(int page, String path, String anchor, int width, int height, int fontSize,
-                                    String title) {
+    public static void playBookPage(int page, int pageCount, String path, String anchor, int width, int height,
+                                    int fontSize, String title) {
+        playBookPage(page, pageCount, path, anchor, 0, width, height, fontSize, title);
+    }
+
+    /**
+     * @param pageCount  pages in the layout {@code page} is from; TTS remaps the page by it when its own
+     *                   layout differs, so it must come with the page, not from the saved copy
+     * @param occurrence which of the places on the page that have the anchor's words, from 0
+     */
+    @TargetApi(26)
+    public static void playBookPage(int page, int pageCount, String path, String anchor, int occurrence, int width,
+                                    int height, int fontSize, String title) {
         LOG.d(TAG, "playBookPage1", page, path, width, height);
 
         TTSEngine.get()
@@ -328,8 +355,12 @@ import java.util.List;
         AppSP.get().lastFontSize = fontSize;
         AppSP.get().lastBookTitle = title;
         AppSP.get().lastBookPage = page;
+        AppSP.get().lastBookPageCount = pageCount;
+        // A service not running yet reloads these from the saved copy as it starts
+        AppSP.get().save();
 
         Intent intent = playBookIntent(page, path, anchor);
+        intent.putExtra(EXTRA_ANCHOR_OCCURRENCE, occurrence);
 
         try {
             if (Build.VERSION.SDK_INT >= 26) {
@@ -342,11 +373,20 @@ import java.util.List;
         }
     }
 
+    /**
+     * Sent with ACTION_PLAY_CURRENT_PAGE. The service is exported, for the media buttons and the
+     * car, so any app can start it; this value is known in this process only, and shows that the
+     * path to open comes from the app itself.
+     */
+    private static final String EXTRA_TOKEN = "EXTRA_TOKEN";
+    private static final String TOKEN = java.util.UUID.randomUUID().toString();
+
     private static Intent playBookIntent(int page, String path, String anchor) {
         Intent intent = new Intent(LibreraApp.context, TTSService.class);
         intent.setAction(TTSService.ACTION_PLAY_CURRENT_PAGE);
         intent.putExtra(EXTRA_INT, page);
         intent.putExtra(EXTRA_PATH, path);
+        intent.putExtra(EXTRA_TOKEN, TOKEN);
         intent.putExtra(EXTRA_ANCHOR, anchor);
         return intent;
     }
@@ -390,7 +430,18 @@ import java.util.List;
                         Arrays.asList(KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                                 KeyEvent.KEYCODE_MEDIA_STOP, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE);
 
-                if (KeyEvent.ACTION_DOWN == event.getAction()) {
+                // Play and pause keys mean what they say - a pause never starts reading, a
+                // play never stops it; only the toggle keys turn it either way. Headphones
+                // send play or pause by the state the phone reports, so this is a no-op then.
+                // Only when the engine and the state the headphones were told agree: where they
+                // differ - the state lags while the engine starts up - the key turns it either way.
+                final boolean wrongWay = event != null && (
+                        (isPlaying && reportedPlaying && event.getKeyCode() == KeyEvent.KEYCODE_MEDIA_PLAY)
+                                || (!isPlaying && !reportedPlaying
+                                && (event.getKeyCode() == KeyEvent.KEYCODE_MEDIA_PAUSE
+                                || event.getKeyCode() == KeyEvent.KEYCODE_MEDIA_STOP)));
+
+                if (event != null && KeyEvent.ACTION_DOWN == event.getAction() && !wrongWay) {
                     if (list.contains(event.getKeyCode())) {
                         LOG.d(TAG, "onMediaButtonEvent", "isPlaying", isPlaying, "isFastBookmarkByTTS",
                                 AppState.get().isFastBookmarkByTTS);
@@ -426,6 +477,10 @@ import java.util.List;
 
             @Override public void onPlayFromMediaId(String mediaId, Bundle extras) {
                 LOG.d(TAG, "onPlayFromMediaId", mediaId);
+                if (TxtUtils.isNotEmpty(mediaId) && !isKnownBook(mediaId)) {
+                    LOG.d(TAG, "onPlayFromMediaId", "not a book of the library or of recent");
+                    return;
+                }
                 if (TxtUtils.isNotEmpty(mediaId) && !mediaId.equals(AppSP.get().lastBookPath)) {
                     // Switching books: start the newly chosen one from its saved position.
                     AppSP.get().lastBookPath = mediaId;
@@ -442,8 +497,8 @@ import java.util.List;
                     } catch (Exception e) {
                         LOG.e(e);
                     }
+                    // The new path makes getDC() recycle the old book's copy and open this one
                     AppSP.get().lastBookPage = page;
-                    cache = null;
                 }
                 playPage("", AppSP.get().lastBookPage, null);
                 EventBus.getDefault()
@@ -515,30 +570,49 @@ import java.util.List;
         // PlaybackStateCompat.Builder().setActions(PlaybackStateCompat.ACTION_PLAY_PAUSE).setState(PlaybackStateCompat.STATE_CONNECTING,
         // 0, 0f).build());
 
-        TTSEngine.get()
-                 .getTTS();
+        // Binding to an engine asks the system about every engine installed, and a phone slow to
+        // answer kept the main thread here (ANR, 10.2.51). A track's player is made at once: the
+        // key that started the service is about to use it
+        if (TTSEngine.get().isMp3()) {
+            TTSEngine.get().getTTS();
+        } else {
+            new Thread(() -> TTSEngine.get().getTTS(), "@T TTS bind").start();
+        }
 
         if (Build.VERSION.SDK_INT >= 24) {
             MediaPlayer mp = new MediaPlayer();
             try {
                 final AssetFileDescriptor afd = getAssets().openFd("silence.mp3");
                 mp.setDataSource(afd);
+                // started once it is ready: started at once, it went to its error state instead
+                mp.setOnPreparedListener(MediaPlayer::start);
                 mp.prepareAsync();
-                mp.start();
-                mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                    @Override public void onCompletion(MediaPlayer mp) {
-                        try {
-                            afd.close();
-                        } catch (IOException e) {
-                            LOG.e(e);
-                        }
+                // Released when done: left to the garbage collector, its finalizer releases it,
+                // and that can take over 10 s and kill the app (TimeoutException in
+                // MediaPlayer.finalize)
+                mp.setOnCompletionListener(player -> {
+                    try {
+                        afd.close();
+                    } catch (IOException e) {
+                        LOG.e(e);
                     }
+                    player.release();
+                });
+                mp.setOnErrorListener((player, what, extra) -> {
+                    try {
+                        afd.close();
+                    } catch (IOException e) {
+                        LOG.e(e);
+                    }
+                    player.release();
+                    return true;
                 });
 
                 LOG.d("silence");
             } catch (IOException e) {
                 LOG.d("silence error");
                 LOG.e(e);
+                mp.release();
             }
         }
 
@@ -565,7 +639,32 @@ import java.util.List;
 
     @Override public BrowserRoot onGetRoot(String clientPackageName, int clientUid, Bundle rootHints) {
         LOG.d(TAG, "onGetRoot", clientPackageName, clientUid);
+        if (!MediaBrowserCallers.isAllowed(this, clientPackageName, clientUid)) {
+            LOG.d(TAG, "onGetRoot", "refused");
+            return null;
+        }
         return new BrowserRoot(MEDIA_ROOT_ID, null);
+    }
+
+    /** A book of the library or of recent, by the path the browse list gives it, and no file of the app's own. */
+    private boolean isKnownBook(String path) {
+        try {
+            if (!path.startsWith("content:") && ExtUtils.isInAppDataDir(this, new java.io.File(path))) {
+                return false;
+            }
+            final FileMeta book = AppDB.get().load(path);
+            if (book != null && Boolean.TRUE.equals(book.getIsSearchBook())) {
+                return true;
+            }
+            for (FileMeta recent : AppData.get().getAllRecent(true)) {
+                if (path.equals(recent.getPath())) {
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return false;
     }
 
     @Override public void onLoadChildren(String parentId,
@@ -637,7 +736,12 @@ import java.util.List;
     }
 
     public boolean startMyForeground() {
-        if (!isStartForeground) {
+        // Every startForegroundService() needs its startForeground(), and the service can have
+        // stopped being one without being destroyed - closing it stops the foreground first, and
+        // a play pressed straight after reaches the same instance before it is gone. Android then
+        // kills the app for a service that never started.
+        if (!isStartForeground || (Build.VERSION.SDK_INT >= 29
+                && getForegroundServiceType() == ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE)) {
             startServiceWithNotification();
             isStartForeground = true;
         }
@@ -698,10 +802,35 @@ import java.util.List;
         return false;
     }
 
+    /**
+     * The start the service has seen last. It stops with that one, never with a plain stopSelf():
+     * that also drops a play pressed a moment ago whose start is still on its way, and Android
+     * then kills the app for a foreground service that never came to the foreground
+     * (ForegroundServiceDidNotStartInTimeException from TTSService.playBookPage).
+     */
+    private volatile int lastStartId;
+
     @TargetApi(Build.VERSION_CODES.ICE_CREAM_SANDWICH_MR1) @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        lastStartId = startId;
 
-        startMyForeground();
+        // No intent: the system starting the service again after its process was gone. There is
+        // nothing to read then, and from Android 12 a service may not come to the foreground from
+        // the background - trying crashed the app - so it stops instead, not to be started again.
+        if (intent == null && !TTSEngine.get().isPlaying()) {
+            LOG.d(TAG, "onStartCommand", "restarted without an intent: stop");
+            stopSelf(lastStartId);
+            return START_NOT_STICKY;
+        }
+
+        try {
+            startMyForeground();
+        } catch (Exception e) {
+            // The system refused the foreground (ForegroundServiceStartNotAllowedException): the
+            // service goes on as an ordinary one rather than taking the app down
+            LOG.e(e);
+            isStartForeground = false;
+        }
 
         LOG.d(TAG, "onStartCommand", intent);
         if (intent == null) {
@@ -748,7 +877,8 @@ import java.util.List;
 
             TTSNotification.hideNotification();
             stopForeground(true);
-            stopSelf();
+            isStartForeground = false;
+            stopSelf(lastStartId);
 
             return START_STICKY;
         }
@@ -770,8 +900,9 @@ import java.util.List;
         }
         if (TTSNotification.TTS_PAUSE.equals(intent.getAction())) {
 
+            // pause pauses and play plays: sent twice, or late, neither turns into the other
             if (TTSEngine.get()
-                         .isMp3PlayPause()) {
+                         .isMp3Pause()) {
                 return START_STICKY;
             }
 
@@ -782,7 +913,7 @@ import java.util.List;
         if (TTSNotification.TTS_PLAY.equals(intent.getAction())) {
 
             if (TTSEngine.get()
-                         .isMp3PlayPause()) {
+                         .isMp3Play()) {
 
                 return START_STICKY;
             }
@@ -816,9 +947,20 @@ import java.util.List;
             playPage("", AppSP.get().lastBookPage - 1, null);
         }
 
+        if (ACTION_PLAY_CURRENT_PAGE.equals(intent.getAction())
+                && !TOKEN.equals(intent.getStringExtra(EXTRA_TOKEN))) {
+            LOG.d(TAG, "onStartCommand", "not from the app itself: ignored");
+            if (!TTSEngine.get().isPlaying()) {
+                stopForeground(true);
+                isStartForeground = false;
+                stopSelf(lastStartId);
+            }
+            return START_NOT_STICKY;
+        }
+
         if (ACTION_PLAY_CURRENT_PAGE.equals(intent.getAction())) {
             if (TTSEngine.get()
-                         .isMp3PlayPause()) {
+                         .isMp3Play()) {
                 TTSNotification.show(AppSP.get().lastBookPath, -1, -1);
                 return START_STICKY;
             }
@@ -826,6 +968,7 @@ import java.util.List;
             int pageNumber = intent.getIntExtra(EXTRA_INT, -1);
             AppSP.get().lastBookPath = intent.getStringExtra(EXTRA_PATH);
             String anchor = intent.getStringExtra(EXTRA_ANCHOR);
+            anchorOccurrence = intent.getIntExtra(EXTRA_ANCHOR_OCCURRENCE, 0);
 
             if (pageNumber != -1) {
                 playPage("", pageNumber, anchor);
@@ -839,6 +982,9 @@ import java.util.List;
     }
 
     private void stopMediaSesstionAndReleaweWakeLock() {
+        // A page still being prepared must not start speaking after this
+        playRequest++;
+        ReadingHighlight.clear();
         TTSEngine.get()
                  .stop(mMediaSessionCompat);
         releaseWakeLock();
@@ -849,9 +995,14 @@ import java.util.List;
 
     public CodecDocument getDC() {
         try {
+            final FoliateDocument reader = FoliateDocument.current();
+            if (reader != null) {
+                return reader;
+            }
 
+            final String currentLayout = layoutKey(AppSP.get().lastBookPath);
             if (AppSP.get().lastBookPath != null && AppSP.get().lastBookPath.equals(
-                    path) && cache != null && wh == AppSP.get().lastBookWidth + AppSP.get().lastBookHeight) {
+                    path) && cache != null && currentLayout.equals(layout)) {
                 LOG.d(TAG, "CodecDocument from cache", AppSP.get().lastBookPath);
                 return cache;
             }
@@ -861,13 +1012,20 @@ import java.util.List;
             }
             path = AppSP.get().lastBookPath;
             LOG.d(TAG, "CodecDocument", "loadingCancelled", TempHolder.get().loadingCancelled);
-            cache = ImageExtractor.singleCodecContext(AppSP.get().lastBookPath, "");
+            // The reader's cancel is not this copy's: it is set each time the app goes to the
+            // background, and a conversion it stops leaves a book of one page to read from
+            cache = TempHolder.get().loadingCancelled.ignoredWhile(() -> {
+                final CodecDocument dc = ImageExtractor.singleCodecContext(AppSP.get().lastBookPath, "");
+                if (dc != null) {
+                    dc.getPageCount(AppSP.get().lastBookWidth, AppSP.get().lastBookHeight, BookCSS.get().fontSizeSp);
+                }
+                return dc;
+            });
             if (cache == null) {
                 TTSNotification.hideNotification();
                 return null;
             }
-            cache.getPageCount(AppSP.get().lastBookWidth, AppSP.get().lastBookHeight, BookCSS.get().fontSizeSp);
-            wh = AppSP.get().lastBookWidth + AppSP.get().lastBookHeight;
+            layout = currentLayout;
             LOG.d(TAG, "CodecDocument new", AppSP.get().lastBookPath, AppSP.get().lastBookWidth,
                     AppSP.get().lastBookHeight);
             return cache;
@@ -875,6 +1033,23 @@ import java.util.List;
             LOG.e(e);
             return null;
         }
+    }
+
+    /**
+     * Whatever makes this copy's pages differ from the reader's: the page it is laid out on, the
+     * book file itself, and the settings the converters make the book with - the same ones the
+     * reader's copy was made with, so a change to any of them makes the copy again.
+     */
+    private static String layoutKey(String path) {
+        final AppState state = AppState.get();
+        final BookCSS css = BookCSS.get();
+        // a sum of the sides would not see the screen turned
+        return AppSP.get().lastBookWidth + "x" + AppSP.get().lastBookHeight + "|" + css.fontSizeSp + "|"
+                + css.toCssString(path).hashCode() + "|" + AbstractCodecContext.getFileNameSalt(path) + "|"
+                + state.isShowFooterNotesInText + state.isReferenceMode + state.isShowPageNumbers
+                + state.isBionicMode + state.enableImageScale + state.textReplacementHash + state.isPreText
+                + state.isCharacterEncoding + state.characterEncoding + css.isAutoHypens + css.documentStyle
+                + css.isEnableBBCode + css.isCapitalLetter + AppSP.get().hypenLang + AppSP.get().isDouble;
     }
 
     /**
@@ -905,6 +1080,9 @@ import java.util.List;
         return duration > 0 ? Math.min(position, duration) : position;
     }
 
+    /** Whether the media session last told the system - and the headphones - it was playing. */
+    private static volatile boolean reportedPlaying;
+
     static void updatePlaybackState() {
         try {
             final MediaSessionCompat session = sessionRef;
@@ -912,6 +1090,7 @@ import java.util.List;
                 return;
             }
             final boolean playing = TTSEngine.get().isPlaying();
+            reportedPlaying = playing;
             // Keep the session active even while paused. Android 13+ renders a MediaStyle
             // notification only through the media controls, and hides it completely when the
             // session is inactive - TTSEngine.stop() deactivates it on pause, which would
@@ -977,14 +1156,64 @@ import java.util.List;
         }
     }
 
+    /**
+     * Takes the headphone buttons back for this app's media session. Android gives them to the
+     * app that played audio last, and the spoken book is played by the TTS engine's process,
+     * not this one: once another app had them (a music or audiobook app, played or paused),
+     * reading on from the screen left a headphone pause going to that app, until a restart
+     * made a new session. A fifth of a second of silence played from here settles it.
+     */
+    private static void claimMediaButtons() {
+        new Thread(() -> {
+            AudioTrack track = null;
+            try {
+                final int rate = 8000;
+                final int bytes = rate / 5 * 2; // 200 ms of 16-bit mono
+                track = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(rate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build())
+                        .setBufferSizeInBytes(bytes)
+                        .setTransferMode(AudioTrack.MODE_STATIC)
+                        .build();
+                track.write(new byte[bytes], 0, bytes);
+                track.play();
+                Thread.sleep(300);
+                track.stop();
+            } catch (Throwable e) {
+                LOG.e(e);
+            } finally {
+                if (track != null) {
+                    track.release();
+                }
+            }
+        }, "ClaimMediaButtons").start();
+    }
+
     @TargetApi(Build.VERSION_CODES.ICE_CREAM_SANDWICH_MR1)
     private void playPage(String preText, int pageNumber, String anchor) {
+        if (bookExecutor.isShutdown()) {
+            // A headset key, or the engine's last word, that came after the service was stopped:
+            // there is nothing left to read with (RejectedExecutionException, 10.2.51)
+            LOG.d(TAG, "playPage", "the service is gone");
+            return;
+        }
         //releaseWakeLock();
         acquireWakeLock();
         mMediaSessionCompat.setActive(true);
         updatePlaybackState();
+        // Only when reading starts or resumes, not on every page it turns to by itself
+        if (!TTSEngine.get().isPlaying()) {
+            claimMediaButtons();
+        }
 
-        if (!AppState.get().allowOtherMusic) {
+        if (!AppState.get().mixWithOtherApps) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 mAudioManager.requestAudioFocus((AudioFocusRequest) audioFocusRequest);
             } else {
@@ -995,200 +1224,326 @@ import java.util.List;
         LOG.d("playPage", preText, pageNumber, anchor);
         if (pageNumber != -1) {
             isActivated = true;
-            EventBus.getDefault()
-                    .post(new MessagePageNumber(pageNumber));
             AppSP.get().lastBookPage = pageNumber;
-            CodecDocument dc = getDC();
-            if (dc == null) {
-                LOG.d(TAG, "CodecDocument", "is NULL");
-                TTSNotification.hideNotification();
-                stopMediaSesstionAndReleaweWakeLock();
-                return;
-            }
+            final int request = ++playRequest;
+            // This copy of the book and every engine's pages are only touched here. FoliateDocument
+            // answers on the main thread and makes its callers wait, so it cannot be asked from
+            // there either; its page is the reader's own and stays unrecycled.
+            bookExecutor.execute(() -> {
+                final CodecDocument dc = getDC();
+                if (dc == null) {
+                    LOG.d(TAG, "CodecDocument", "is NULL");
+                    mainHandler.post(() -> {
+                        if (request == playRequest) {
+                            TTSNotification.hideNotification();
+                            stopMediaSesstionAndReleaweWakeLock();
+                        }
+                    });
+                    return;
+                }
+                final int pageCount = dc.getPageCount();
+                final int number = pageInLayout(dc, pageNumber, pageCount);
+                final CodecPage page = number < pageCount ? dc.getPage(number) : null;
+                String pageHTML = null;
+                TextWord[][] words = null;
+                if (page != null) {
+                    pageHTML = page.getPageHTML();
+                    // This copy is laid out at the reader's size, so its words fall where the reader's do
+                    words = page.getText();
+                    if (!(dc instanceof FoliateDocument)) {
+                        page.recycle();
+                    }
+                }
+                if (dc instanceof FoliateDocument) {
+                    // Its WebView stops answering in the background; the next pages are read
+                    // out of it now, while it still does
+                    ((FoliateDocument) dc).readAhead(number);
+                }
+                // The page's text made speakable here, not on the main thread: its many regular
+                // expressions over a long page took long enough there to freeze the app (ANR)
+                final String html = pageHTML == null ? null : TxtUtils.replaceHTMLforTTS(pageHTML,
+                        AppState.get().ttsPauseAfterParagraph && ExtUtils.isTextFomat(AppSP.get().lastBookPath));
+                final TextWord[][] pageWords = words;
+                mainHandler.post(() -> {
+                    if (request == playRequest) {
+                        readingWords = pageWords;
+                        String start = placeText(pageNumber, number, anchor);
+                        // Play after pause: the page is read from the words it was started from, or
+                        // the saved paragraph counts from the top of the page and reading goes back
+                        final AppSP sp = AppSP.get();
+                        if (TxtUtils.isEmpty(start) && TxtUtils.isEmpty(preText)
+                                && number == sp.lastBookParagraphAnchorPage
+                                && TxtUtils.isNotEmpty(sp.lastBookParagraphAnchor)) {
+                            start = sp.lastBookParagraphAnchor;
+                            anchorOccurrence = sp.lastBookParagraphAnchorOccurrence;
+                            LOG.d(TAG, "resume from", start, anchorOccurrence, "par", sp.lastBookParagraph);
+                        }
+                        speakPage(preText, number, start, pageCount, html);
+                    }
+                });
+            });
+        }
+    }
 
-            AppSP.get().lastBookPageCount = dc.getPageCount();
-            LOG.d(TAG, "CodecDocument PageCount", pageNumber, AppSP.get().lastBookPageCount);
-            if (pageNumber >= AppSP.get().lastBookPageCount) {
-                Vibro.vibrateFinish();
-                LOG.d(TAG, "CodecDocument Book is Finished");
-                EventBus.getDefault()
-                        .post(new TtsStatus());
-
-                stopMediaSesstionAndReleaweWakeLock();
-                stopSelf();
-                return;
-            }
-
-            CodecPage page = dc.getPage(pageNumber);
-            if(page==null){
-                EventBus.getDefault()
-                        .post(new TtsStatus());
-
-                stopMediaSesstionAndReleaweWakeLock();
-                stopSelf();
-                return;
-            }
-            String pageHTML = page.getPageHTML();
-            page.recycle();
-            pageHTML = TxtUtils.replaceHTMLforTTS(pageHTML);
-
-            if (TxtUtils.isNotEmpty(anchor)) {
-                int indexOf = pageHTML.indexOf(anchor);
-                if (indexOf > 0) {
-                    pageHTML = pageHTML.substring(indexOf);
-                    LOG.d("find anchor new text", pageHTML);
+    /**
+     * The same place in the layout TTS has now. With the book closed that is a layout of its own -
+     * this engine's copy, not the pages the reader left off on - and a page number means nothing
+     * in another layout. The book's saved page text finds the page; failing that, the percentage.
+     */
+    private int pageInLayout(CodecDocument dc, int page, int pageCount) {
+        final int from = AppSP.get().lastBookPageCount;
+        if (from <= 0 || from == pageCount) {
+            return page;
+        }
+        final int estimate = Math.min(pageCount - 1, Math.round((float) page / from * pageCount));
+        AppSP.get().lastBookParagraph = 0;
+        try {
+            final String text = savedPageText();
+            if (TxtUtils.isNotEmpty(text)) {
+                final int found = dc.findBookmarkPage(estimate + 1, null, text);
+                if (found > 0) {
+                    LOG.d(TAG, "pageInLayout", page, from, "found", found - 1, pageCount);
+                    return found - 1;
                 }
             }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        LOG.d(TAG, "pageInLayout", page, from, "estimate", estimate, pageCount);
+        return estimate;
+    }
 
-            LOG.d(TAG, pageHTML);
+    private String savedPageText() {
+        final AppBook book = SharedBooks.load(AppSP.get().lastBookPath);
+        return book == null ? null : book.pt;
+    }
 
-            if (TxtUtils.isEmpty(pageHTML)) {
-                LOG.d("empty page play next one", emptyPageCount);
-                emptyPageCount++;
-                if (emptyPageCount < 3) {
-                    playPage("", AppSP.get().lastBookPage + 1, null);
-                }
-                return;
-            }
-            emptyPageCount = 0;
+    /** Where to start on a page that was moved to another layout: the words the reader left at. */
+    private String placeText(int asked, int number, String anchor) {
+        if (asked == number && TxtUtils.isEmpty(anchor) || TxtUtils.isNotEmpty(anchor)) {
+            return anchor;
+        }
+        final String text = savedPageText();
+        if (TxtUtils.isEmpty(text)) {
+            return anchor;
+        }
+        final String words = text.trim();
+        return words.substring(0, Math.min(24, words.length()));
+    }
 
-            String[] parts = TxtUtils.getParts(pageHTML);
-            String firstPart =
-                    pageNumber + 1 >= AppSP.get().lastBookPageCount || AppState.get().ttsTunnOnLastWord ? pageHTML :
-                            parts[0];
-            final String secondPart =
-                    pageNumber + 1 >= AppSP.get().lastBookPageCount || AppState.get().ttsTunnOnLastWord ? "" : parts[1];
+    /** The words of the page being read, where the engine lays them out to be marked. */
+    private volatile TextWord[][] readingWords;
 
-            if (TxtUtils.isNotEmpty(preText)) {
-                char last = preText.charAt(preText.length() - 1);
-                if (last == '-') {
-                    preText = TxtUtils.replaceLast(preText, "-", "");
-                    firstPart = preText + firstPart;
-                } else {
-                    firstPart = preText + " " + firstPart;
-                }
-            }
-            final String preText1 = preText;
+    /** Which of the places with the anchor's words the next page read starts from. */
+    private volatile int anchorOccurrence;
 
-            if (Build.VERSION.SDK_INT >= 15) {
-                TTSEngine.get()
-                         .getTTS()
-                         .setOnUtteranceProgressListener(new UtteranceProgressListener() {
-                             @Override public void onStart(String utteranceId) {
-                                 LOG.d(TAG, "onUtteranceCompleted onStart", utteranceId);
-                             }
-
-                             @Override public void onError(String utteranceId) {
-                                 LOG.d(TAG, "onUtteranceCompleted onError", utteranceId);
-                                 if (!utteranceId.equals(TTSEngine.UTTERANCE_ID_DONE)) {
-                                     return;
-                                 }
-                                 stopMediaSesstionAndReleaweWakeLock();
-                                 EventBus.getDefault()
-                                         .post(new TtsStatus());
-                             }
-
-                             @Override public void onDone(String utteranceId) {
-
-                                 LOG.d(TAG, "onUtteranceCompleted", utteranceId);
-                                 if (utteranceId.startsWith(TTSEngine.STOP_SIGNAL)) {
-                                     stopMediaSesstionAndReleaweWakeLock();
-
-                                     return;
-                                 }
-                                 if (utteranceId.startsWith(TTSEngine.FINISHED_SIGNAL)) {
-                                     if (TxtUtils.isNotEmpty(preText1)) {
-                                         AppSP.get().lastBookParagraph =
-                                                 Integer.parseInt(utteranceId.replace(TTSEngine.FINISHED_SIGNAL, ""));
-                                     } else {
-                                         AppSP.get().lastBookParagraph = Integer.parseInt(
-                                                 utteranceId.replace(TTSEngine.FINISHED_SIGNAL, "")) + 1;
-                                     }
-                                     return;
-                                 }
-
-                                 if (!utteranceId.equals(TTSEngine.UTTERANCE_ID_DONE)) {
-                                     LOG.d(TAG, "onUtteranceCompleted skip", utteranceId);
-                                     return;
-                                 }
-
-                                 if (System.currentTimeMillis() > TempHolder.get().timerFinishTime) {
-                                     LOG.d(TAG, "Update-timer-Stop1");
-                                     stopMediaSesstionAndReleaweWakeLock();
-                                     stopSelf();
-                                     return;
-                                 }
-
-                                 onPageSpeechFinished();
-                                 AppSP.get().lastBookParagraph = 0;
-                                 playPage(secondPart, AppSP.get().lastBookPage + 1, null);
-                             }
-                         });
-            } else {
-                TTSEngine.get()
-                         .getTTS()
-                         .setOnUtteranceCompletedListener(new OnUtteranceCompletedListener() {
-                             @Override public void onUtteranceCompleted(String utteranceId) {
-                                 if (utteranceId.startsWith(TTSEngine.STOP_SIGNAL)) {
-                                     stopMediaSesstionAndReleaweWakeLock();
-
-                                     return;
-                                 }
-                                 if (utteranceId.startsWith(TTSEngine.FINISHED_SIGNAL)) {
-                                     if (TxtUtils.isNotEmpty(preText1)) {
-                                         AppSP.get().lastBookParagraph =
-                                                 Integer.parseInt(utteranceId.replace(TTSEngine.FINISHED_SIGNAL, ""));
-                                     } else {
-                                         AppSP.get().lastBookParagraph = Integer.parseInt(
-                                                 utteranceId.replace(TTSEngine.FINISHED_SIGNAL, "")) + 1;
-                                     }
-                                     return;
-                                 }
-
-                                 if (!utteranceId.equals(TTSEngine.UTTERANCE_ID_DONE)) {
-                                     LOG.d(TAG, "onUtteranceCompleted skip", "");
-                                     return;
-                                 }
-
-                                 LOG.d(TAG, "onUtteranceCompleted", utteranceId);
-                                 if (System.currentTimeMillis() > TempHolder.get().timerFinishTime) {
-                                     LOG.d(TAG, "Update-timer-Stop2");
-                                     stopMediaSesstionAndReleaweWakeLock();
-                                     stopSelf();
-                                     return;
-                                 }
-
-                                 onPageSpeechFinished();
-                                 AppSP.get().lastBookParagraph = 0;
-                                 playPage(secondPart, AppSP.get().lastBookPage + 1, null);
-                             }
-                         });
-            }
-
-            onPageSpeechStarted(firstPart);
-
-            TTSEngine.get()
-                     .speek(firstPart);
-
-            TTSNotification.show(AppSP.get().lastBookPath, pageNumber + 1, dc.getPageCount());
-            LOG.d("TtsStatus send");
+    private void speakPage(String preText, final int pageNumber, String anchor, int pageCount, String pageHTML) {
+        AppSP.get().lastBookPage = pageNumber;
+        EventBus.getDefault()
+                .post(new MessagePageNumber(pageNumber));
+        AppSP.get().lastBookPageCount = pageCount;
+        LOG.d(TAG, "CodecDocument PageCount", pageNumber, AppSP.get().lastBookPageCount);
+        if (pageNumber >= AppSP.get().lastBookPageCount) {
+            Vibro.vibrateFinish();
+            LOG.d(TAG, "CodecDocument Book is Finished");
             EventBus.getDefault()
                     .post(new TtsStatus());
 
-            TTSNotification.showLast();
-
-            new Thread(() -> {
-                try {
-                    Thread.sleep(500);
-                } catch (InterruptedException e) {
-                }
-                AppBook load = SharedBooks.load(AppSP.get().lastBookPath);
-                load.currentPageChanged(pageNumber + 1, AppSP.get().lastBookPageCount);
-
-                SharedBooks.saveNow(load);
-                AppProfile.save(this);
-            }, "@T TTS Save").start();
+            stopMediaSesstionAndReleaweWakeLock();
+            stopSelf(lastStartId);
+            return;
         }
+
+        if (pageHTML == null) {
+            EventBus.getDefault()
+                    .post(new TtsStatus());
+
+            stopMediaSesstionAndReleaweWakeLock();
+            stopSelf(lastStartId);
+            return;
+        }
+        boolean cut = false;
+        if (TxtUtils.isNotEmpty(anchor)) {
+            final int occurrence = anchorOccurrence;
+            int indexOf = TxtUtils.indexOfLetters(pageHTML, anchor, occurrence);
+            anchorOccurrence = 0;
+            if (indexOf > 0) {
+                pageHTML = pageHTML.substring(indexOf);
+                LOG.d("find anchor new text", pageHTML);
+                AppSP.get().lastBookParagraphAnchor = anchor;
+                AppSP.get().lastBookParagraphAnchorOccurrence = occurrence;
+                AppSP.get().lastBookParagraphAnchorPage = pageNumber;
+                cut = true;
+            }
+        }
+        if (!cut) {
+            AppSP.get().lastBookParagraphAnchor = null;
+            AppSP.get().lastBookParagraphAnchorPage = -1;
+        }
+
+        LOG.d(TAG, pageHTML);
+
+        if (TxtUtils.isEmpty(pageHTML)) {
+            LOG.d("empty page play next one", emptyPageCount);
+            emptyPageCount++;
+            if (emptyPageCount < 3) {
+                playPage("", AppSP.get().lastBookPage + 1, null);
+            }
+            return;
+        }
+        emptyPageCount = 0;
+
+        String[] parts = TxtUtils.getParts(pageHTML);
+        String firstPart =
+                pageNumber + 1 >= AppSP.get().lastBookPageCount || AppState.get().ttsTunnOnLastWord ? pageHTML :
+                        parts[0];
+        final String secondPart =
+                pageNumber + 1 >= AppSP.get().lastBookPageCount || AppState.get().ttsTunnOnLastWord ? "" : parts[1];
+
+        if (TxtUtils.isNotEmpty(preText)) {
+            char last = preText.charAt(preText.length() - 1);
+            if (last == '-') {
+                preText = TxtUtils.replaceLast(preText, "-", "");
+                firstPart = preText + firstPart;
+            } else {
+                firstPart = preText + " " + firstPart;
+            }
+        }
+        final String preText1 = preText;
+        ReadingHighlight.prepare(pageNumber, readingWords, firstPart);
+
+        if (Build.VERSION.SDK_INT >= 15) {
+            final TextToSpeech engine = TTSEngine.get().getTTS();
+            if (engine == null) {
+                LOG.d(TAG, "speakPage", "no engine to read with");
+                stopMediaSesstionAndReleaweWakeLock();
+                EventBus.getDefault().post(new TtsStatus());
+                return;
+            }
+            engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                         @Override public void onStart(String utteranceId) {
+                             LOG.d(TAG, "onUtteranceCompleted onStart", utteranceId);
+                             // Reading was asked for before the engine was ready, and the state
+                             // went out as paused: headphones would send play to pause it
+                             if (!reportedPlaying) {
+                                 new Handler(Looper.getMainLooper()).post(TTSService::updatePlaybackState);
+                             }
+                             if (utteranceId.startsWith(TTSEngine.FINISHED_SIGNAL)) {
+                                 ReadingHighlight.show(Integer.parseInt(
+                                         utteranceId.replace(TTSEngine.FINISHED_SIGNAL, "")));
+                             }
+                         }
+
+                         @Override public void onError(String utteranceId) {
+                             LOG.d(TAG, "onUtteranceCompleted onError", utteranceId);
+                             if (!utteranceId.equals(TTSEngine.UTTERANCE_ID_DONE)) {
+                                 return;
+                             }
+                             stopMediaSesstionAndReleaweWakeLock();
+                             EventBus.getDefault()
+                                     .post(new TtsStatus());
+                         }
+
+                         @Override public void onDone(String utteranceId) {
+
+                             LOG.d(TAG, "onUtteranceCompleted", utteranceId);
+                             if (utteranceId.startsWith(TTSEngine.STOP_SIGNAL)) {
+                                 stopMediaSesstionAndReleaweWakeLock();
+
+                                 return;
+                             }
+                             if (utteranceId.startsWith(TTSEngine.FINISHED_SIGNAL)) {
+                                 if (TxtUtils.isNotEmpty(preText1)) {
+                                     AppSP.get().lastBookParagraph =
+                                             Integer.parseInt(utteranceId.replace(TTSEngine.FINISHED_SIGNAL, ""));
+                                 } else {
+                                     AppSP.get().lastBookParagraph = Integer.parseInt(
+                                             utteranceId.replace(TTSEngine.FINISHED_SIGNAL, "")) + 1;
+                                 }
+                                 return;
+                             }
+
+                             if (!utteranceId.equals(TTSEngine.UTTERANCE_ID_DONE)) {
+                                 LOG.d(TAG, "onUtteranceCompleted skip", utteranceId);
+                                 return;
+                             }
+
+                             if (System.currentTimeMillis() > TempHolder.get().timerFinishTime) {
+                                 LOG.d(TAG, "Update-timer-Stop1");
+                                 stopMediaSesstionAndReleaweWakeLock();
+                                 stopSelf(lastStartId);
+                                 return;
+                             }
+
+                             onPageSpeechFinished();
+                             AppSP.get().lastBookParagraph = 0;
+                             playPage(secondPart, AppSP.get().lastBookPage + 1, null);
+                         }
+                     });
+        } else {
+            TTSEngine.get()
+                     .getTTS()
+                     .setOnUtteranceCompletedListener(new OnUtteranceCompletedListener() {
+                         @Override public void onUtteranceCompleted(String utteranceId) {
+                             if (utteranceId.startsWith(TTSEngine.STOP_SIGNAL)) {
+                                 stopMediaSesstionAndReleaweWakeLock();
+
+                                 return;
+                             }
+                             if (utteranceId.startsWith(TTSEngine.FINISHED_SIGNAL)) {
+                                 if (TxtUtils.isNotEmpty(preText1)) {
+                                     AppSP.get().lastBookParagraph =
+                                             Integer.parseInt(utteranceId.replace(TTSEngine.FINISHED_SIGNAL, ""));
+                                 } else {
+                                     AppSP.get().lastBookParagraph = Integer.parseInt(
+                                             utteranceId.replace(TTSEngine.FINISHED_SIGNAL, "")) + 1;
+                                 }
+                                 return;
+                             }
+
+                             if (!utteranceId.equals(TTSEngine.UTTERANCE_ID_DONE)) {
+                                 LOG.d(TAG, "onUtteranceCompleted skip", "");
+                                 return;
+                             }
+
+                             LOG.d(TAG, "onUtteranceCompleted", utteranceId);
+                             if (System.currentTimeMillis() > TempHolder.get().timerFinishTime) {
+                                 LOG.d(TAG, "Update-timer-Stop2");
+                                 stopMediaSesstionAndReleaweWakeLock();
+                                 stopSelf(lastStartId);
+                                 return;
+                             }
+
+                             onPageSpeechFinished();
+                             AppSP.get().lastBookParagraph = 0;
+                             playPage(secondPart, AppSP.get().lastBookPage + 1, null);
+                         }
+                     });
+        }
+
+        onPageSpeechStarted(firstPart);
+
+        TTSEngine.get()
+                 .speek(firstPart);
+
+        TTSNotification.show(AppSP.get().lastBookPath, pageNumber + 1, pageCount);
+        LOG.d("TtsStatus send");
+        EventBus.getDefault()
+                .post(new TtsStatus());
+
+        TTSNotification.showLast();
+
+        new Thread(() -> {
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+            }
+            AppBook load = SharedBooks.load(AppSP.get().lastBookPath);
+            load.currentPageChanged(pageNumber + 1, AppSP.get().lastBookPageCount);
+
+            SharedBooks.saveNow(load);
+            AppProfile.save(this);
+        }, "@T TTS Save").start();
     }
 
     @Override public void onDestroy() {
@@ -1218,10 +1573,15 @@ import java.util.List;
         serviceRef = null;
         mMediaSessionCompat.release();
 
-        if (cache != null) {
-            cache.recycle();
-        }
-        path = null;
+        // After any page still being read out of it
+        bookExecutor.execute(() -> {
+            if (cache != null) {
+                cache.recycle();
+                cache = null;
+            }
+            path = null;
+        });
+        bookExecutor.shutdown();
         LOG.d(TAG, "onDestroy:TTS playBookPage1");
     }
 

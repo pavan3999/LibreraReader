@@ -13,20 +13,18 @@ import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
-import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
 import android.os.Build;
-import android.os.ParcelFileDescriptor;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Base64;
 import android.util.Pair;
 
-import androidx.annotation.RequiresApi;
 
 import com.BaseExtractor;
 import com.foobnix.LibreraApp;
 import com.foobnix.android.utils.Dips;
 import com.foobnix.android.utils.LOG;
-import com.foobnix.android.utils.Safe;
 import com.foobnix.dao2.FileMeta;
 import com.foobnix.ext.CacheZipUtils;
 import com.foobnix.ext.CacheZipUtils.CacheDir;
@@ -35,9 +33,10 @@ import com.foobnix.ext.CbzCbrExtractor;
 import com.foobnix.ext.EbookMeta;
 import com.foobnix.ext.EpubExtractor;
 import com.foobnix.ext.Fb2Extractor;
+import com.foobnix.ext.LitExtract;
 import com.foobnix.ext.MobiExtract;
 import com.foobnix.ext.OdtExtractor;
-import com.foobnix.ext.RtfExtract;
+import com.foobnix.ext.office.RtfToEpub;
 import com.foobnix.model.AppSP;
 import com.foobnix.model.AppState;
 import com.foobnix.pdf.info.AnnotationsFinder;
@@ -50,6 +49,7 @@ import com.foobnix.pdf.info.PageUrl;
 import com.foobnix.pdf.info.R;
 import com.foobnix.pdf.info.TintUtil;
 import com.foobnix.pdf.info.model.BookCSS;
+import com.foobnix.librerax.BookOpenGuard;
 import com.foobnix.pdf.info.wrapper.MagicHelper;
 import com.foobnix.pdf.search.activity.PageImageState;
 import com.foobnix.ui2.AppDB;
@@ -71,6 +71,9 @@ import org.ebookdroid.droids.mupdf.codec.PdfContext;
 import org.ebookdroid.droids.mupdf.codec.TextWord;
 import org.ebookdroid.droids.mupdf.codec.exceptions.MuPdfPasswordException;
 
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -79,10 +82,13 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+
+import org.ebookdroid.core.codec.Annotation;
+import org.ebookdroid.core.codec.PageLink;
+import org.greenrobot.eventbus.EventBus;
+import com.foobnix.pdf.search.activity.msg.InvalidateMessage;
 import java.util.Locale;
 
-import mobi.librera.smartreflow.AndroidPlatformImage;
-import mobi.librera.smartreflow.SmartReflow1;
 
 public class ImageExtractor {
 
@@ -94,6 +100,11 @@ public class ImageExtractor {
     public static volatile CodecContext codecContex;
     public static String pathCache;
     static int pageCount = 0;
+
+    /** Pages in the book open for reading, as the two-page spreads are laid out by. */
+    public static int getPageCount() {
+        return pageCount;
+    }
     static int whCache;
     private static ImageExtractor instance;
     private final Context c;
@@ -113,6 +124,14 @@ public class ImageExtractor {
     public static void clearErrors() {
         if (sp != null) {
             sp.edit().clear().commit();
+        }
+        if (instance != null) {
+            final File[] marks = instance.markDir().listFiles();
+            if (marks != null) {
+                for (File mark : marks) {
+                    mark.delete();
+                }
+            }
         }
     }
 
@@ -170,6 +189,34 @@ public class ImageExtractor {
         }
     }
 
+    private static final ExecutorService closer = Executors.newSingleThreadExecutor(r -> new Thread(r, "@T DocClose"));
+    private static final AtomicInteger closing = new AtomicInteger();
+
+    public static void closeInBackground(final Runnable close) {
+        closing.incrementAndGet();
+        closer.execute(() -> {
+            try {
+                close.run();
+            } catch (Throwable e) {
+                LOG.e(e);
+            } finally {
+                closing.decrementAndGet();
+            }
+        });
+    }
+
+    public static void awaitClosed() {
+        if (closing.get() == 0 || Looper.myLooper() == Looper.getMainLooper()) {
+            return;
+        }
+        try {
+            closer.submit(() -> {
+            }).get();
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+    }
+
     public static synchronized void clearCodeDocument() {
         if (codeCache != null) {
             codeCache.recycle();
@@ -191,7 +238,12 @@ public class ImageExtractor {
         pathCache = path;
     }
 
-    public static synchronized CodecDocument singleCodecContext(final String path, String
+    public static CodecDocument singleCodecContext(final String path, String passw) {
+        awaitClosed();
+        return singleCodecContextLocked(path, passw);
+    }
+
+    private static synchronized CodecDocument singleCodecContextLocked(final String path, String
             passw) {
         try {
             CodecContext codecContex = BookType.getCodecContextByPath(path);
@@ -212,7 +264,12 @@ public class ImageExtractor {
         }
     }
 
-    public static synchronized CodecDocument getNewCodecContext(final String path, String
+    public static CodecDocument getNewCodecContext(final String path, String passw, int w, int h) {
+        awaitClosed();
+        return getNewCodecContextLocked(path, passw, w, h);
+    }
+
+    private static synchronized CodecDocument getNewCodecContextLocked(final String path, String
             passw, int w, int h) {
 
         if (path.equals(pathCache) /* && whCache == h + w */ && codeCache != null && !codeCache.isRecycled()) {
@@ -259,31 +316,6 @@ public class ImageExtractor {
     public static Bitmap messageFileBitmap(String msg, String name) {
         return BaseExtractor.getBookCoverWithTitle(msg, name, true);
     }
-
-    @RequiresApi(api = Build.VERSION_CODES.LOLLIPOP)
-    public Bitmap coverPDFNative(PageUrl pageUrl) {
-        try {
-            LOG.d("Cover-PDF-navite");
-            try (PdfRenderer renderer = new PdfRenderer(ParcelFileDescriptor.open(new File(pageUrl.getPath()), ParcelFileDescriptor.MODE_READ_ONLY))) {
-                try(PdfRenderer.Page page = renderer.openPage(0)) {
-
-                    final float k = (float) page.getHeight() / page.getWidth();
-                    int width = pageUrl.getWidth();
-                    int height = (int) (width * k);
-
-                    Bitmap bitmap = Bitmap.createBitmap(width, height, AppsConfig.CURRENT_BITMAP_ARGB);
-                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-
-                    return bitmap;
-                }
-            }
-        } catch (Exception e) {
-            LOG.e(e);
-            return null;
-        }
-
-    }
-
 
     public Bitmap proccessCoverPage(PageUrl pageUrl) {
         String path = pageUrl.getPath();
@@ -332,6 +364,22 @@ public class ImageExtractor {
             }
         }
 
+        if (!ExtUtils.isZip(path)) {
+            return coverOf(pageUrl, path, null);
+        }
+        // Unpacked into a folder of its own and read from it, down to the cover drawn in the
+        // cover process: in the shared ZipApp the next archive unpacked emptied it first, and a
+        // book got another one's cover or none. Not under the shared lock either, which would
+        // draw one zipped book's cover at a time, however slow its first page.
+        final File workDir = CacheZipUtils.newWorkDir();
+        try {
+            return coverOf(pageUrl, path, workDir);
+        } finally {
+            CacheZipUtils.removeWorkDir(workDir);
+        }
+    }
+
+    private Bitmap coverOf(PageUrl pageUrl, String path, File workDir) {
         // The copy of a storage book lives in the cache and is not a book of the user's, so it
         // gets a record of its own instead of one in the library.
         final boolean isSafCopy = CacheZipUtils.isSafBookCopy(path);
@@ -347,7 +395,9 @@ public class ImageExtractor {
 
         LOG.d("proccessCoverPage fileMeta", fileMeta, pageUrl);
 
-        EbookMeta ebookMeta = FileMetaCore.get().getEbookMeta(path, CacheDir.ZipApp, CalirbeExtractor.isCalibre(fileMeta.getPath()) || fileMeta.getState() != FileMetaCore.STATE_FULL);
+        final boolean extract = CalirbeExtractor.isCalibre(fileMeta.getPath()) || fileMeta.getState() != FileMetaCore.STATE_FULL;
+        EbookMeta ebookMeta = workDir != null ? FileMetaCore.get().getEbookMetaIn(path, workDir, extract)
+                : FileMetaCore.get().getEbookMeta(path, CacheDir.ZipApp, extract);
         String unZipPath = ebookMeta.getUnzipPath();
 
         if (fileMeta.getState() != FileMetaCore.STATE_FULL) {
@@ -377,23 +427,29 @@ public class ImageExtractor {
             cover = BaseExtractor.arrayToBitmap(Fb2Extractor.get().getBookCover(unZipPath), pageUrl.getWidth());
         } else if (BookType.MOBI.is(unZipPath)) {
             cover = BaseExtractor.arrayToBitmap(MobiExtract.getBookCover(unZipPath), pageUrl.getWidth());
+        } else if (BookType.LIT.is(unZipPath)) {
+            cover = BaseExtractor.arrayToBitmap(LitExtract.getBookCover(unZipPath), pageUrl.getWidth());
         } else if (BookType.RTF.is(unZipPath)) {
-            cover = BaseExtractor.arrayToBitmap(RtfExtract.getImageCover(unZipPath), pageUrl.getWidth());
+            cover = BaseExtractor.arrayToBitmap(RtfToEpub.coverImage(unZipPath), pageUrl.getWidth());
         } else if (BookType.PDF.is(unZipPath)) {
-            if (Build.VERSION.SDK_INT >= 29 && Arrays.asList(COVER_PAGE, COVER_PAGE_NO_EFFECT, COVER_PAGE_WITH_EFFECT)
-                                                     .contains(pageUrl.getPage())) {
-                LOG.d("Native-PDF-cover", pageUrl);
-                cover = coverPDFNative(pageUrl);
-                if (cover == null) {
-                    LOG.d("Native-PDF-cover", "error", pageUrl);
-                    cover = proccessOtherPage(pageUrl);
-                }
-            } else {
-                cover = proccessOtherPage(pageUrl);
-            }
-        } else if (BookType.DJVU.is(unZipPath) || BookType.TIFF.is(unZipPath)) {
-            cover = proccessOtherPage(pageUrl);
+            // With the engine the book is read with, which IMG.toUrl keeps in the cover's url
+            cover = drawnCover(pageUrl);
+        } else if (BookType.DJVU.is(unZipPath)) {
+            cover = drawnCover(pageUrl);
             LOG.d("BookType.DJVU", cover, pageUrl);
+        } else if (BookType.TIFF.is(unZipPath)) {
+            try {
+                cover = drawnCover(pageUrl);
+            } catch (Exception e) {
+                LOG.e(e, unZipPath);
+            }
+            if (cover == null && !CoverProcess.isFailed(LibreraApp.context, unZipPath)) {
+                // A TIFF libtiff does not read - a kind of image it does not draw, or a damaged
+                // file - says so, under its name, rather than #error
+                cover = BaseExtractor.getBookCoverWithTitle(LibreraApp.context.getString(R.string.not_supported),
+                        ExtUtils.getFileName(unZipPath), true);
+                pageUrl.tempWithWatermakr = true;
+            }
         } else if (BookType.CBZ.is(unZipPath) || BookType.CBR.is(unZipPath)) {
             cover = BaseExtractor.arrayToBitmap(CbzCbrExtractor.getBookCover(unZipPath), pageUrl.getWidth());
         } else if (BookType.FOLDER.is(unZipPath)) {
@@ -421,6 +477,16 @@ public class ImageExtractor {
         LOG.d("udpateFullMeta ImageExtractor", fileMeta.getAuthor());
 
         return cover;
+    }
+
+    /**
+     * A cover the engine draws from the book's first page, drawn in the cover process: a page
+     * that takes minutes would otherwise hold the engine lock all that time, and no other cover
+     * would be drawn and no book opened meanwhile. A page that took too long gets the cover with
+     * the book's title, see {@link CoverProcess}.
+     */
+    private Bitmap drawnCover(PageUrl pageUrl) {
+        return CoverProcess.render(LibreraApp.context, pageUrl).bitmap;
     }
 
     public Bitmap generalCoverWithEffect(PageUrl pageUrl, Bitmap cover) {
@@ -472,7 +538,7 @@ public class ImageExtractor {
         }
 
         final CodecPageInfo pageInfo = codeCache.getPageInfo(page);
-        if (pageInfo == null) {
+        if (pageInfo == null || pageInfo.width <= 0 || pageInfo.height <= 0) {
             LOG.d("TEST", "pageInfo is null" + path);
             return null;
         }
@@ -481,8 +547,6 @@ public class ImageExtractor {
 
         RectF rectF = new RectF(0, 0, 1f, 1f);
         final float k = (float) pageInfo.height / pageInfo.width;
-        final float kScreen = (float) pageUrl.getHeight() / pageUrl.getWidth();
-        //final float kScreen = Dips.screenHeight()/Dips.screenWidth();
 
         int width = pageUrl.getWidth();
         int height = (int) (width * k);
@@ -502,6 +566,11 @@ public class ImageExtractor {
 
         }
         bitmapRef = pageCodec.renderBitmap(width, height, rectF, false);
+        if (bitmapRef == null || bitmapRef.getBitmap() == null) {
+            // the page could not be drawn: the caller falls back to a cover of its own
+            LOG.d("TEST", "page is not drawn" + path);
+            return null;
+        }
 
         bitmap = bitmapRef.getBitmap();
 
@@ -534,7 +603,10 @@ public class ImageExtractor {
             // render, which measures the crop on a much smaller bitmap, cannot replace the
             // rectangle belonging to the page text stored below.
             final boolean mappable = pageUrl.isDoText() && pageUrl.getNumber() == 0 && pageUrl.getRotate() == 0;
-            final RectF appliedCrop = mappable ? new RectF() : null;
+            // The crop of a half page or a turned one, of the bitmap as turned and cut, is kept
+            // apart: the page's sharp zoom part is drawn from it, text selection stays off
+            final boolean drawn = pageUrl.isDoText() && !mappable;
+            final RectF appliedCrop = mappable || drawn ? new RectF() : null;
 
             if (BookType.DJVU.is(pageUrl.getPath())) {
                 Bitmap sample = pageCodec.renderBitmapSimple(PageCropper.MAX_WIDTH, PageCropper.MAX_HEIGHT, rectF).getBitmap();
@@ -547,29 +619,15 @@ public class ImageExtractor {
 
             if (mappable) {
                 PageImageState.get().putPageCrop(pageUrl.getPage(), appliedCrop);
+            } else if (drawn) {
+                PageImageState.get().putDrawnCrop(pageUrl.getPage(), pageUrl.getNumber(), appliedCrop);
             }
         } else if (pageUrl.isDoText()) {
             // Drop any rectangle left over from an earlier cropped render of this page.
-            PageImageState.get().putPageCrop(pageUrl.getPage(), null);
-        }
-
-        if (AppSP.get().isSmartReflow) {
-            try {
-                final AndroidPlatformImage input = new AndroidPlatformImage(bitmap);
-
-                SmartReflow1 sm = new SmartReflow1();
-                sm.process(input);
-
-                final int rWidth = (int) (bitmap.getWidth() * 0.6);
-                final int rHeight = (int) (rWidth * kScreen);
-                LOG.d("SmartReflow", rWidth, rHeight, k, kScreen);
-                final AndroidPlatformImage output = new AndroidPlatformImage(rWidth, rHeight);
-                sm.reflow(output);
-                bitmap.recycle();
-                bitmap = output.getImage();
-            } catch (Exception e) {
-                LOG.e(e);
+            if (pageUrl.getNumber() == 0) {
+                PageImageState.get().putPageCrop(pageUrl.getPage(), null);
             }
+            PageImageState.get().putDrawnCrop(pageUrl.getPage(), pageUrl.getNumber(), null);
         }
 
         if (pageUrl.isInvert()) {
@@ -581,24 +639,19 @@ public class ImageExtractor {
         }
 
         LOG.d("pageUrl", pageUrl.isDoText(), pageCodec.isRecycled(), codeCache.isRecycled());
-        if (pageUrl.isDoText() && !pageCodec.isRecycled() && !codeCache.isRecycled()) {
-
-            //if (HorizontalViewActivity.class.getSimpleName().equals(AppSP.get().lastClosedActivity)) {
-            TextWord[][] text = pageCodec.getText();
-            PageImageState.get().pagesText.put(pageUrl.getPage(), text);
-            PageImageState.get().pagesLinks.put(pageUrl.getPage(), pageCodec.getPageLinks());
-            // The reader's own marks, resolved on this thread for the same reason the text is:
-            // finding one in a reflowable book means searching, and the page is about to be drawn.
-            PageImageState.get().pagesMarks.put(pageUrl.getPage(),
-                    AnnotationsFinder.forCurrentBook().forPage(codeCache, pageCodec, pageUrl.getPage()));
-            if (BookType.PDF.is(path)) {
-                PageImageState.get().pagesAnnotation.put(pageUrl.getPage(), pageCodec.getAnnotations());
-            }
-            LOG.d("pageUrl Load-page-text", text != null ? text.length : 0);
-            //}
-        }
-
-        if (!pageCodec.isRecycled()) {
+        final List<Runnable> later = TEXT_LATER.get();
+        if (pageUrl.isDoText() && later != null && !isNeedDisableMagicInPDFDjvu) {
+            // The page is shown first and its text read after: 7 to 44 ms of each page turned,
+            // 100 on the first page of a book. The page is let go of once it is read.
+            final CodecPage textPage = pageCodec;
+            final CodecDocument textDoc = codeCache;
+            final int textPageNumber = pageUrl.getPage();
+            final String textPath = path;
+            final int codecPageNumber = page;
+            later.add(() -> readPageText(textDoc, textPage, codecPageNumber, textPageNumber, textPath, true));
+        } else if (pageUrl.isDoText()) {
+            readPageText(codeCache, pageCodec, page, pageUrl.getPage(), path, false);
+        } else if (!pageCodec.isRecycled()) {
             pageCodec.recycle();
         }
         if (isNeedDisableMagicInPDFDjvu) {
@@ -610,6 +663,84 @@ public class ImageExtractor {
         }
 
         return bitmap;
+    }
+
+    /**
+     * Set by the reader's page loader: the text of each page it draws is read only after the page
+     * is handed over to be shown - the tasks are left here, and the loader runs them then.
+     */
+    public static final ThreadLocal<List<Runnable>> TEXT_LATER = new ThreadLocal<>();
+
+    /**
+     * Reads the text, the links, the reader's marks and the PDF's annotations of a page drawn
+     * for reading, then lets go of the page.
+     *
+     * @param onMain whether the page is shown already: what was read is then put in place on the
+     *               main thread, which draws from it, and the pages are drawn again with it
+     */
+    private static void readPageText(final CodecDocument doc, final CodecPage drawn, final int page,
+                                     final int key, final String path, final boolean onMain) {
+        CodecPage pageCodec = drawn;
+        try {
+            if (pageCodec.isRecycled() && !doc.isRecycled()) {
+                // The document hands the same page object to every thread that asks for this
+                // page, and the sharp part of a zoomed page (PageImaveView.renderDetail) closes
+                // it when it is drawn. Opened zoomed, the page lost that race, kept no text and
+                // could not be selected or searched on screen: the page is opened again for it.
+                pageCodec = doc.getPage(page);
+            }
+            if (pageCodec.isRecycled() || doc.isRecycled()) {
+                return;
+            }
+            TextWord[][] readText = pageCodec.getText();
+            List<PageLink> readLinks = pageCodec.getPageLinks();
+            if (readLinks == null && !doc.isRecycled()) {
+                // Closed while it was read, by the same race: kept empty, its links would never
+                // be underlined nor tapped (a table of contents dead until the book is reopened),
+                // and the text read may be the empty one of a closed page too
+                pageCodec = doc.getPage(page);
+                readText = pageCodec.getText();
+                readLinks = pageCodec.getPageLinks();
+            }
+            final TextWord[][] text = readText;
+            final List<PageLink> links = readLinks;
+            // The reader's own marks, resolved here for the same reason the text is: finding one
+            // in a reflowable book means searching
+            final List<AnnotationsFinder.Drawn> marks =
+                    AnnotationsFinder.forCurrentBook().forPage(doc, pageCodec, key);
+            final List<Annotation> annotations = BookType.PDF.is(path) ? pageCodec.getAnnotations() : null;
+            LOG.d("pageUrl Load-page-text", key, text != null ? text.length : 0);
+            final Runnable put = () -> {
+                final PageImageState state = PageImageState.get();
+                state.pagesText.put(key, text);
+                state.pagesLinks.put(key, links);
+                state.pagesMarks.put(key, marks);
+                if (annotations != null) {
+                    state.pagesAnnotation.put(key, annotations);
+                }
+            };
+            if (!onMain) {
+                put.run();
+                return;
+            }
+            new Handler(Looper.getMainLooper()).post(() -> {
+                // Another book opened meanwhile: its pages are not this one's
+                if (doc != codeCache || doc.isRecycled()) {
+                    return;
+                }
+                put.run();
+                EventBus.getDefault().post(new InvalidateMessage());
+            });
+        } catch (Exception e) {
+            LOG.e(e);
+        } finally {
+            if (!pageCodec.isRecycled()) {
+                pageCodec.recycle();
+            }
+            if (pageCodec != drawn && !drawn.isRecycled()) {
+                drawn.recycle();
+            }
+        }
     }
 
     @Deprecated
@@ -642,26 +773,127 @@ public class ImageExtractor {
             return getStreamInner(imageUri, "");
         }
         final String hash = "" + imageUri.hashCode();
-        try {
-            final InputStream streamInner;
-            if (sp.contains(hash)) {
+        // The mark names the run of the app that made it. One of this run is a drawing of the
+        // same page still under way, not a crash; one of an earlier run is a crash only if that
+        // run ended in one - an update, or the app stopped by the user or the system while the
+        // page was being drawn, left marks that kept good pages out for good.
+        final Object mark = readMark(hash);
+        if (mark != null) {
+            final boolean thisRun = mark instanceof String && mark.equals(BookOpenGuard.RUN);
+            if (!thisRun && !BookOpenGuard.lastRunEndedNormally(c)) {
                 LOG.d("Error-crash", imageUri, hash);
                 return messageFile("#crash", "");
             }
-            try {
-                sp.edit().putBoolean(hash, true).commit();
-                streamInner = getStreamInner(imageUri, hash);
-            } finally {
-                sp.edit().remove(hash).commit();
+            if (thisRun) {
+                return getStreamInner(imageUri, hash);
             }
-            return streamInner;
+        }
+        try {
+            writeMark(hash);
+            return getStreamInner(imageUri, hash);
         } finally {
+            clearMark(hash);
+        }
+    }
 
+    /** Whether drawing the page the url names took the app down in an earlier run. */
+    public boolean crashedBefore(final String imageUri) {
+        final Object mark = readMark("" + imageUri.hashCode());
+        return mark != null && !BookOpenGuard.RUN.equals(mark) && !BookOpenGuard.lastRunEndedNormally(c);
+    }
+
+    /**
+     * Draws a part of a page under a mark of its own, as a page is drawn (see getStream): a
+     * part that took the app down is not drawn again, and its page is still shown.
+     *
+     * @return null, not drawn, if drawing it took the app down before
+     */
+    public <T> T drawGuarded(final String key, final java.util.concurrent.Callable<T> draw) throws Exception {
+        final String hash = "" + key.hashCode();
+        final Object mark = readMark(hash);
+        if (mark != null && !BookOpenGuard.RUN.equals(mark)) {
+            if (!BookOpenGuard.lastRunEndedNormally(c)) {
+                LOG.d("Error-crash", key, hash);
+                return null;
+            }
+        } else if (mark != null) {
+            return draw.call();
+        }
+        try {
+            writeMark(hash);
+            return draw.call();
+        } finally {
+            clearMark(hash);
+        }
+    }
+
+    private Object readMark(final String hash) {
+        // Marks were kept in preferences before: one left by a crash then still counts
+        if (sp != null && sp.contains(hash)) {
+            return sp.getAll().get(hash);
+        }
+        return readMark(new File(markDir(), hash));
+    }
+
+    private void writeMark(final String hash) {
+        writeMark(new File(markDir(), hash));
+    }
+
+    private void clearMark(final String hash) {
+        new File(markDir(), hash).delete();
+        if (sp != null && sp.contains(hash)) {
+            sp.edit().remove(hash).commit();
+        }
+    }
+
+    /**
+     * Each page being drawn is marked with a small file of its own. A crash takes only the
+     * process down, and a file written survives that; the marks were two synchronous preference
+     * commits, each writing the whole file out and waiting for the disk - 3 to 30 ms of each
+     * page turned, before it was shown.
+     */
+    private File markDir() {
+        if (markDir == null) {
+            final File dir = new File(c.getFilesDir(), "page-marks");
+            dir.mkdirs();
+            markDir = dir;
+        }
+        return markDir;
+    }
+
+    private volatile File markDir;
+
+    private static String readMark(final File file) {
+        if (!file.isFile()) {
+            return null;
+        }
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            final byte[] bytes = new byte[(int) Math.min(file.length(), 256)];
+            int read = 0;
+            while (read < bytes.length) {
+                final int n = in.read(bytes, read, bytes.length - read);
+                if (n < 0) {
+                    break;
+                }
+                read += n;
+            }
+            return new String(bytes, 0, read, "UTF-8");
+        } catch (Exception e) {
+            LOG.e(e);
+            return "";
+        }
+    }
+
+    private static void writeMark(final File file) {
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+            out.write(BookOpenGuard.RUN.getBytes("UTF-8"));
+        } catch (Exception e) {
+            LOG.e(e);
         }
     }
 
     private boolean isCrashGuarded(String imageUri) {
-        if (imageUri.startsWith(Safe.TXT_SAFE_RUN) || imageUri.startsWith("data:") || imageUri.startsWith("assets:")) {
+        if (imageUri.startsWith("data:") || imageUri.startsWith("assets:")) {
             return false;
         }
         try {
@@ -679,12 +911,6 @@ public class ImageExtractor {
     public InputStream getStreamInner(final String imageUri, String hash) throws IOException {
         LOG.d("TEST", "url: " + imageUri);
 
-        if (imageUri.startsWith(Safe.TXT_SAFE_RUN)) {
-            LOG.d("MUPDF!", Safe.TXT_SAFE_RUN, "begin", imageUri);
-            //return LibreraApp.context.getResources().getAssets().open("opds/web.png");
-            return messageFile("safe run", "stub");
-
-        }
         // Pictures off the network never come here: Glide fetches and decodes those itself, at
         // the size they are shown at (see OkHttpUrlLoader).
         if (imageUri.startsWith("data:")) {
@@ -722,6 +948,27 @@ public class ImageExtractor {
                     return c.getContentResolver().openInputStream(Uri.parse(path));
                 }
                 String display = ExtUtils.getFileName(Uri.decode(path));
+
+                // A comic's cover is read out of the archive in place, through the provider's
+                // descriptor: the book is not copied for it
+                if (AppState.get().isSafBookCovers && (BookType.CBZ.is(display) || BookType.CBR.is(display)) && Arrays.asList(COVER_PAGE, COVER_PAGE_NO_EFFECT, COVER_PAGE_WITH_EFFECT)
+                                                                                    .contains(pageUrl.getPage())) {
+                    if (pageUrl.getHeight() == 0) {
+                        pageUrl.setHeight((int) (pageUrl.getWidth() * 1.5));
+                    }
+                    Bitmap cover = BaseExtractor.arrayToBitmap(CbzCbrExtractor.getBookCover(path), pageUrl.getWidth());
+                    if (cover != null) {
+                        if (pageUrl.getPage() == COVER_PAGE_NO_EFFECT) {
+                            return bitmapToStreamRAW(cover);
+                        }
+                        try {
+                            MagicHelper.isNeedBC = false;
+                            return bitmapToStreamRAW(generalCoverWithEffect(pageUrl, cover));
+                        } finally {
+                            MagicHelper.isNeedBC = true;
+                        }
+                    }
+                }
 
                 // A book the readers can open only as a file: with covers for added storage
                 // asked for, the cover is read from a copy, thrown away again below unless it is

@@ -30,6 +30,12 @@ import java.util.regex.Pattern;
  *     user's fonts would silently not load.</li>
  * <li><b>{@code font-family:'Charis SIL'}</b> and the other fonts built into MuPDF get a generic
  *     family after them, as the WebView has no font by that name (see {@link #BUILT_IN_FONT}).</li>
+ * <li><b>{@code body, div, p{line-height:1.2em !important}}</b> loses its unit. MuPDF reads the
+ *     em of each element against that element's own font size; a browser works it out once, at
+ *     the body's size, and every heading inherits that length - a heading twice the text's size
+ *     got a line only 1.2 times the text's, and its lines ran into each other. A unitless line
+ *     height is inherited as the factor and applied to each element's own size, as MuPDF does
+ *     (see {@link #LINE_HEIGHT}).</li>
  * </ul>
  *
  * The result is handed to foliate's {@code renderer.setStyles([before, after])}: {@link #before()}
@@ -43,6 +49,10 @@ public class FoliateCss {
 
     /** `src:url('...')` as BookCSS writes it, with a bare filesystem path inside. */
     private static final Pattern FONT_URL = Pattern.compile("src:url\\('([^']*)'\\)");
+
+    /** The line height BookCSS gives the text, in em; see the class comment. */
+    private static final Pattern LINE_HEIGHT = Pattern.compile(
+            "(body, div, p\\{line-height:)(\\d+(?:\\.\\d+)?)em( !important;\\})");
 
     /** The exact declaration BookCSS emits; see the class comment. */
     private static final String FONT_SIZE_HACK = "font-size:medium !important;";
@@ -89,6 +99,23 @@ public class FoliateCss {
         css.append("strikethrough{text-decoration:line-through;}");
         css.append("letter{float:left;}");
 
+        // The size of a MOBI <font>, against the text around it as MuPDF has it (html-parse.c's
+        // mobi_font_size). A browser takes size="4" for the keyword `large`, a fixed 18px whatever
+        // the reader's own font size: the first paragraph of a chapter set in it came out far
+        // larger than the text in Samsung DeX, and the same as it on a phone.
+        final String[] em = {"0.67em", "0.83em", "1em", "1.17em", "1.33em", "1.5em", "1.67em"};
+        for (int i = 0; i < em.length; i++) {
+            css.append("font[size=\"").append(i + 1).append("\"]{font-size:").append(em[i]).append(";}");
+        }
+        final String[] plus = {"1.17em", "1.33em", "1.5em", "1.67em", "1.67em", "1.67em"};
+        for (int i = 0; i < plus.length; i++) {
+            css.append("font[size=\"+").append(i + 1).append("\"]{font-size:").append(plus[i]).append(";}");
+        }
+        final String[] minus = {"0.83em", "0.67em", "0.67em", "0.67em", "0.67em", "0.67em"};
+        for (int i = 0; i < minus.length; i++) {
+            css.append("font[size=\"-").append(i + 1).append("\"]{font-size:").append(minus[i]).append(";}");
+        }
+
         return css.toString();
     }
 
@@ -124,6 +151,16 @@ public class FoliateCss {
         css.append("h1,h2,h3,h4,h5,h6,img,svg{text-indent:0 !important;}");
         css.append("title>p,subtitle{text-align:center !important;text-indent:0 !important;}");
 
+        // An inline image sits on its parent's line, so that line's indent moves it, and at
+        // width:100% it then runs off the page. Separate rules: an old WebView without :has()
+        // drops the whole rule it appears in.
+        css.append("figure{text-indent:0 !important;}");
+        css.append("div:has(>svg,>img){text-indent:0 !important;}");
+        // A cover page puts its picture straight in <body> (fb2mobi: `<body><svg width="100%">`);
+        // pushed in by the indent, it overflowed the column into a second, empty page. The
+        // paragraphs keep their indent: BookCSS gives p and div their own.
+        css.append("body:has(>svg,>img){text-indent:0 !important;}");
+
         return css.toString();
     }
 
@@ -145,6 +182,7 @@ public class FoliateCss {
         }
         css = css.replace(FONT_SIZE_HACK, "");
         css = PAGE_RULE.matcher(css).replaceAll("");
+        css = LINE_HEIGHT.matcher(css).replaceAll("$1$2$3");
         return withGenericFallback(rewriteFontUrls(css)) + overrides();
     }
 
@@ -180,8 +218,26 @@ public class FoliateCss {
     /**
      * The em size in device pixels: foliate-js's own font size, kept apart from MuPDF's
      * ({@code Dips.spToPx(fontSizeSpFoliate)}). The page is captured at device pixels, so the bridge
-     * divides this by {@code window.devicePixelRatio} to get the CSS pixels to set on the root.
+     * divides this by {@link #fontDensity()} to get the CSS pixels to set on the root.
      */
+    /**
+     * The density the font size and the margins are worked out in, device pixels to the CSS pixel.
+     * The bridge divides by this rather than by the WebView's own devicePixelRatio. The two differ
+     * where the WebView is on another display than the system's default one: in Samsung DeX the
+     * reader moves between the phone's screen (480dpi) and the monitor (160dpi), and the size
+     * came out a third of the reader's setting on one and three times it on the other - the text
+     * at Chrome's 8px minimum on the phone after DeX. The WebView scales the CSS pixels to the
+     * display it is on itself.
+     */
+    static float fontDensity() {
+        try {
+            return Math.max(0.1f, android.content.res.Resources.getSystem().getDisplayMetrics().density);
+        } catch (Throwable e) {
+            LOG.e(e);
+            return 1f;
+        }
+    }
+
     static int rootFontSizePx() {
         try {
             return Math.max(1, Dips.spToPx(BookCSS.get().fontSizeSpFoliate));

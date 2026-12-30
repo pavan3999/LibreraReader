@@ -2,9 +2,13 @@
 #include <android/log.h>
 #include <jni.h>
 #include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include <unistd.h>
 
 #include "../ebookdroid.h"
 #include "../javahelpers.h"
@@ -55,6 +59,103 @@ jni_new_locks();
 
 extern void
 jni_free_locks(fz_locks_context* locks);
+
+/*
+ * What MuPDF may hold in the whole process, open books and the library scan together. A broken file
+ * can ask for anything: a few bytes of JBIG2 header ask for gigabytes, which are then cleared, and
+ * the main thread waits for that memory until the app is not responding. Over this a decoder is
+ * told there is no memory, and the file fails to open as any other broken file does.
+ */
+#define MAX_MEMORY ((uint64_t)1024 * 1024 * 1024)
+
+static size_t memory_limit;
+static size_t memory_used;
+
+typedef union
+{
+    size_t size;
+    max_align_t align;
+} memory_header;
+
+static int
+memory_reserve(size_t size)
+{
+    if (size >= memory_limit) {
+        return 0;
+    }
+    if (__atomic_add_fetch(&memory_used, size, __ATOMIC_RELAXED) > memory_limit) {
+        __atomic_sub_fetch(&memory_used, size, __ATOMIC_RELAXED);
+        return 0;
+    }
+    return 1;
+}
+
+static void
+memory_release(size_t size)
+{
+    __atomic_sub_fetch(&memory_used, size, __ATOMIC_RELAXED);
+}
+
+static void*
+memory_malloc(void* user, size_t size)
+{
+    if (!memory_reserve(size)) {
+        ERROR("MuPDF memory limit: %zu asked, %zu in use", size, memory_used);
+        return NULL;
+    }
+    memory_header* header = malloc(sizeof(memory_header) + size);
+    if (!header) {
+        memory_release(size);
+        return NULL;
+    }
+    header->size = size;
+    return header + 1;
+}
+
+static void
+memory_free(void* user, void* p)
+{
+    if (p) {
+        memory_header* header = (memory_header*)p - 1;
+        memory_release(header->size);
+        free(header);
+    }
+}
+
+static void*
+memory_realloc(void* user, void* p, size_t size)
+{
+    if (!p) {
+        return memory_malloc(user, size);
+    }
+    memory_header* old = (memory_header*)p - 1;
+    const size_t old_size = old->size;
+    if (size > old_size && !memory_reserve(size - old_size)) {
+        ERROR("MuPDF memory limit: %zu asked, %zu in use", size, memory_used);
+        return NULL;
+    }
+    memory_header* header = realloc(old, sizeof(memory_header) + size);
+    if (!header) {
+        if (size > old_size) {
+            memory_release(size - old_size);
+        }
+        return NULL;
+    }
+    if (size < old_size) {
+        memory_release(old_size - size);
+    }
+    header->size = size;
+    return header + 1;
+}
+
+static fz_alloc_context memory_alloc = { NULL, memory_malloc, memory_realloc, memory_free };
+
+static void
+memory_init()
+{
+    const uint64_t quarter = (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE) / 4;
+    memory_limit = (size_t)(quarter < MAX_MEMORY ? quarter : MAX_MEMORY);
+}
 
 ///////////////////
 static struct sigaction old_sa[32]; // Using fixed size instead of NSIG
@@ -290,7 +391,8 @@ JNIEXPORT jlong
     }
     DEBUG("MuPdfDocument.nativeOpen(): storememory = %d", storememory);
 
-    doc->ctx = fz_new_context(NULL, NULL, FZ_STORE_DEFAULT);
+    memory_init();
+    doc->ctx = fz_new_context(&memory_alloc, NULL, FZ_STORE_DEFAULT);
     // doc->ctx = fz_new_context(NULL, NULL, FZ_STORE_DEFAULT);
     //  doc->ctx = fz_new_context(NULL, NULL, FZ_STORE_UNLIMITED);
 
@@ -1266,7 +1368,8 @@ JNIEXPORT jobject
     fz_context* ctx = doc_t->ctx;
     fz_document* doc = doc_t->document;
 
-    if (!ctx || !doc || !page) {
+    /* A page that failed to load has no fz_page: MuPDF then gives no text page at all */
+    if (!ctx || !doc || !page || !page->page) {
         return NULL;
     }
 
@@ -1299,7 +1402,7 @@ JNIEXPORT jobject
         fz_stext_options opts;
         stext = fz_new_stext_page_from_page(ctx, page->page, NULL);
 
-        for (fz_stext_block* block = stext->first_block; block; block = block->next) {
+        for (fz_stext_block* block = stext ? stext->first_block : NULL; block; block = block->next) {
             if (block->type == FZ_STEXT_BLOCK_TEXT) {
                 for (fz_stext_line* line = block->u.t.first_line; line; line = line->next) {
                     for (fz_stext_char* ch = line->first_char; ch; ch = ch->next) {
@@ -1434,6 +1537,60 @@ bookmark_needle(JNIEnv* env, jstring jtext, char* needle, int size)
     }
 }
 
+static void
+bookmark_lower(char* text)
+{
+    char utf[8];
+    char* dst = text;
+    const char* src = text;
+    int rune, len;
+
+    while (*src) {
+        src += fz_chartorune(&rune, src);
+        len = fz_runetochar(utf, fz_tolower(rune));
+        if (dst + len > src) {
+            break;
+        }
+        memcpy(dst, utf, len);
+        dst += len;
+    }
+    *dst = 0;
+}
+
+static char*
+bookmark_haystack(fz_context* ctx, fz_stext_page* stext)
+{
+    fz_buffer* buf = NULL;
+    char* text = NULL;
+    size_t size;
+
+    fz_var(buf);
+    fz_var(text);
+
+    fz_try(ctx)
+    {
+        buf = fz_new_buffer_from_stext_page(ctx, stext);
+        const char* src = fz_string_from_buffer(ctx, buf);
+        size = strlen(src) * 3 + 8;
+        if (size > INT_MAX) {
+            fz_throw(ctx, FZ_ERROR_LIMIT, "page text too long");
+        }
+        text = fz_malloc(ctx, size);
+        bookmark_text(src, text, (int)size);
+        bookmark_lower(text);
+    }
+    fz_always(ctx)
+    {
+        fz_drop_buffer(ctx, buf);
+    }
+    fz_catch(ctx)
+    {
+        fz_free(ctx, text);
+        text = NULL;
+    }
+    return text;
+}
+
 // pageno is estimated by the bookmark percent, search pageno, pageno+1, pageno-1 ... pageno+-range,
 // returns the nearest page with text1 (bookmark text), else the nearest page with text2 (page text), else -1
 JNIEXPORT jint JNICALL
@@ -1448,9 +1605,9 @@ Java_org_ebookdroid_droids_mupdf_codec_MuPdfDocument_findBookmarkPageInternal(JN
     renderdocument_t* doc = (renderdocument_t*)(long)handle;
     fz_stext_options opts = { FZ_STEXT_DEHYPHENATE };
     fz_stext_page* stext = NULL;
+    char* haystack = NULL;
     char needle1[BOOKMARK_NEEDLE_SIZE];
     char needle2[BOOKMARK_NEEDLE_SIZE];
-    fz_quad quad;
     int count = 0;
     int found1 = -1;
     int found2 = -1;
@@ -1464,6 +1621,8 @@ Java_org_ebookdroid_droids_mupdf_codec_MuPdfDocument_findBookmarkPageInternal(JN
     if (!needle1[0] && !needle2[0]) {
         return -1;
     }
+    bookmark_lower(needle1);
+    bookmark_lower(needle2);
 
     fz_try(doc->ctx)
     {
@@ -1475,6 +1634,7 @@ Java_org_ebookdroid_droids_mupdf_codec_MuPdfDocument_findBookmarkPageInternal(JN
     }
 
     fz_var(stext);
+    fz_var(haystack);
     fz_var(found1);
     fz_var(found2);
 
@@ -1487,14 +1647,19 @@ Java_org_ebookdroid_droids_mupdf_codec_MuPdfDocument_findBookmarkPageInternal(JN
         fz_try(doc->ctx)
         {
             stext = fz_new_stext_page_from_page_number(doc->ctx, doc->document, page - 1, &opts);
-            if (needle1[0] && fz_search_stext_page(doc->ctx, stext, needle1, NULL, &quad, 1) > 0) {
-                found1 = page;
-            } else if (needle2[0] && found2 == -1 && fz_search_stext_page(doc->ctx, stext, needle2, NULL, &quad, 1) > 0) {
-                found2 = page;
+            haystack = bookmark_haystack(doc->ctx, stext);
+            if (haystack) {
+                if (needle1[0] && strstr(haystack, needle1)) {
+                    found1 = page;
+                } else if (needle2[0] && found2 == -1 && strstr(haystack, needle2)) {
+                    found2 = page;
+                }
             }
         }
         fz_always(doc->ctx)
         {
+            fz_free(doc->ctx, haystack);
+            haystack = NULL;
             fz_drop_stext_page(doc->ctx, stext);
             stext = NULL;
         }
@@ -1578,16 +1743,70 @@ Java_org_ebookdroid_droids_mupdf_codec_MuPdfDocument_saveInternal(JNIEnv* env,
     pdf_write_options opts = { 0 };
     opts.do_incremental = pdf_can_be_saved_incrementally(ctx, idoc);
 
-    DEBUG("save to file 3");
+    DEBUG("save to file 3 incremental=%d", opts.do_incremental);
 
-    fz_try(ctx)
-    {
-        // fz_write_document(ctx, doc_t->document, path, &opts);
-        pdf_save_document(ctx, idoc, path, &opts);
-    }
-    fz_catch(ctx)
-    {
-        ERROR("save to file not success");
+    if (opts.do_incremental) {
+        // Appended to the file: MuPDF first cuts it back to the size it had when opened, so the
+        // document goes on from the file as saved - else a second save while the book stays
+        // open (to send it, say) cut off the first one's changes, and its xref pointed past the
+        // end of the file
+        int saved = 0;
+        fz_try(ctx)
+        {
+            pdf_save_document(ctx, idoc, path, &opts);
+            saved = 1;
+        }
+        fz_catch(ctx)
+        {
+            ERROR("save to file not success: %s", fz_caught_message(ctx));
+        }
+        if (saved) {
+            fz_stream* file = NULL;
+            fz_var(file);
+            fz_try(ctx)
+            {
+                file = fz_open_file(ctx, path);
+                fz_seek(ctx, file, 0, SEEK_END);
+                int64_t size = fz_tell(ctx, file);
+                fz_seek(ctx, file, 0, SEEK_SET);
+                fz_drop_stream(ctx, idoc->file);
+                idoc->file = file;
+                idoc->file_size = size;
+                file = NULL;
+                DEBUG("save to file: reading on from the saved file, %lld bytes", (long long)size);
+            }
+            fz_catch(ctx)
+            {
+                fz_drop_stream(ctx, file);
+                ERROR("save to file: saved file not reopened: %s", fz_caught_message(ctx));
+            }
+        }
+    } else {
+        // Written whole, beside the book and then put in its place: written straight over it,
+        // the file was emptied while the document still read its objects from it
+        size_t len = strlen(path) + 32;
+        char* temp = (char*)malloc(len);
+        if (temp) {
+            snprintf(temp, len, "%s.librera-save", path);
+            int saved = 0;
+            fz_try(ctx)
+            {
+                pdf_save_document(ctx, idoc, temp, &opts);
+                saved = 1;
+            }
+            fz_catch(ctx)
+            {
+                ERROR("save to file not success: %s", fz_caught_message(ctx));
+            }
+            if (saved && rename(temp, path) != 0) {
+                ERROR("save to file: not moved into place");
+                saved = 0;
+            }
+            if (!saved) {
+                unlink(temp);
+            }
+            free(temp);
+        }
     }
     (*env)->ReleaseStringUTFChars(env, fname, path);
     DEBUG("save to file 4");
@@ -1937,6 +2156,114 @@ Java_org_ebookdroid_droids_mupdf_codec_MuPdfDocument_deleteAnnotationInternal(JN
     }
 }
 
+// Moves an ink annotation - a drawing - by dx, dy in page space: its strokes are read, shifted
+// and written back, so its colour and width stay as they were. Other annotations are left alone.
+JNIEXPORT void JNICALL
+Java_org_ebookdroid_droids_mupdf_codec_MuPdfDocument_moveAnnotationInternal(JNIEnv* env,
+                                                                            jobject thiz,
+                                                                            jlong handle,
+                                                                            jlong pagehandle,
+                                                                            int annot_index,
+                                                                            jfloat dx,
+                                                                            jfloat dy)
+{
+    renderdocument_t* doc_t = (renderdocument_t*)(long)handle;
+    renderpage_t* page = (renderpage_t*)(long)pagehandle;
+    if (!doc_t || !doc_t->ctx || !doc_t->document || !page) {
+        return;
+    }
+    fz_context* ctx = doc_t->ctx;
+    fz_point* pts = NULL;
+    int* counts = NULL;
+    fz_var(pts);
+    fz_var(counts);
+    fz_try(ctx)
+    {
+        pdf_annot* annot = pdf_first_annot(ctx, (pdf_page*)page->page);
+        int i, j, k, n, total = 0;
+        for (i = 0; i < annot_index && annot; i++) {
+            annot = pdf_next_annot(ctx, annot);
+        }
+        if (annot && pdf_annot_type(ctx, annot) == PDF_ANNOT_INK) {
+            n = pdf_annot_ink_list_count(ctx, annot);
+            counts = fz_malloc_array(ctx, n, int);
+            for (i = 0; i < n; i++) {
+                counts[i] = pdf_annot_ink_list_stroke_count(ctx, annot, i);
+                total += counts[i];
+            }
+            pts = fz_malloc_array(ctx, total, fz_point);
+            k = 0;
+            for (i = 0; i < n; i++) {
+                for (j = 0; j < counts[i]; j++) {
+                    fz_point p = pdf_annot_ink_list_stroke_vertex(ctx, annot, i, j);
+                    pts[k].x = p.x + dx;
+                    pts[k].y = p.y + dy;
+                    k++;
+                }
+            }
+            pdf_set_annot_ink_list(ctx, annot, n, counts, pts);
+            pdf_update_page(ctx, (pdf_page*)page->page);
+        }
+    }
+    fz_always(ctx)
+    {
+        fz_free(ctx, pts);
+        fz_free(ctx, counts);
+    }
+    fz_catch(ctx)
+    {
+    }
+}
+
+// Gives an ink annotation - a drawing - a new colour (when color is not null) and a new line
+// width (when width is above 0), keeping its strokes. Other annotations are left alone.
+JNIEXPORT void JNICALL
+Java_org_ebookdroid_droids_mupdf_codec_MuPdfDocument_styleAnnotationInternal(JNIEnv* env,
+                                                                             jobject thiz,
+                                                                             jlong handle,
+                                                                             jlong pagehandle,
+                                                                             int annot_index,
+                                                                             jfloatArray jcolor,
+                                                                             jfloat width)
+{
+    renderdocument_t* doc_t = (renderdocument_t*)(long)handle;
+    renderpage_t* page = (renderpage_t*)(long)pagehandle;
+    if (!doc_t || !doc_t->ctx || !doc_t->document || !page) {
+        return;
+    }
+    fz_context* ctx = doc_t->ctx;
+    float color[3];
+    int has_color = 0;
+    if (jcolor != NULL && (*env)->GetArrayLength(env, jcolor) >= 3) {
+        jfloat* co = (*env)->GetFloatArrayElements(env, jcolor, 0);
+        color[0] = co[0];
+        color[1] = co[1];
+        color[2] = co[2];
+        (*env)->ReleaseFloatArrayElements(env, jcolor, co, JNI_ABORT);
+        has_color = 1;
+    }
+    fz_try(ctx)
+    {
+        pdf_annot* annot = pdf_first_annot(ctx, (pdf_page*)page->page);
+        int i;
+        for (i = 0; i < annot_index && annot; i++) {
+            annot = pdf_next_annot(ctx, annot);
+        }
+        if (annot && pdf_annot_type(ctx, annot) == PDF_ANNOT_INK) {
+            if (has_color) {
+                pdf_set_annot_color(ctx, annot, 3, color);
+            }
+            if (width > 0) {
+                pdf_set_annot_border(ctx, annot, width);
+            }
+            pdf_update_page(ctx, (pdf_page*)page->page);
+        }
+    }
+    fz_catch(ctx)
+    {
+    }
+}
+
 JNIEXPORT void JNICALL
 Java_org_ebookdroid_droids_mupdf_codec_MuPdfPage_addMarkupAnnotationInternal(JNIEnv* env,
                                                                              jobject thiz,
@@ -2184,7 +2511,8 @@ JNIEXPORT jbyteArray
     fz_document* doc = doc_t->document;
     pdf_document* idoc = pdf_specifics(ctx, doc);
 
-    if (!ctx || !doc || !page) {
+    /* A page that failed to load has no fz_page to take text from */
+    if (!ctx || !doc || !page || !page->page) {
         return NULL;
     }
 

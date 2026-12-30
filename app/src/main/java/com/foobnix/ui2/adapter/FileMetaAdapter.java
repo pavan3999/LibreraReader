@@ -3,8 +3,10 @@ package com.foobnix.ui2.adapter;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.MenuItem;
 import android.view.MenuItem.OnMenuItemClickListener;
@@ -23,6 +25,7 @@ import androidx.fragment.app.FragmentActivity;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.recyclerview.widget.RecyclerView.ViewHolder;
 
+import com.foobnix.ext.PageEstimate;
 import com.foobnix.android.utils.Apps;
 import com.foobnix.android.utils.Dips;
 import com.foobnix.android.utils.LOG;
@@ -57,6 +60,7 @@ import java.io.File;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import org.ebookdroid.common.settings.books.SharedBooks;
 
 public class FileMetaAdapter extends AppRecycleAdapter<FileMeta, RecyclerView.ViewHolder> implements FastScroller.SectionIndexer {
 
@@ -152,6 +156,11 @@ public class FileMetaAdapter extends AppRecycleAdapter<FileMeta, RecyclerView.Vi
                     itemView.getLayoutParams().width = ViewGroup.LayoutParams.WRAP_CONTENT;
                     // itemView.getLayoutParams().height = itemView.getLayoutParams().width * 2;
                 }
+            }
+            // The remote stops on the whole book, not on the heart, the menu or the author
+            // inside it: OK opens the book, a long OK and the Menu key reach the rest.
+            if (itemView instanceof ViewGroup) {
+                ((ViewGroup) itemView).setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
             }
             return new FileMetaViewHolder(itemView);
         }
@@ -252,7 +261,7 @@ public class FileMetaAdapter extends AppRecycleAdapter<FileMeta, RecyclerView.Vi
             holder.imageParent.setVisibility(AppState.get().isShowImages ? View.VISIBLE : View.GONE);
 
             String path = fileMeta.getPath();
-            Clouds.showHideCloudImage(holder.cloudImage, path);
+            Clouds.showHideCloudImageInList(holder.cloudImage, path);
 
         } else if (holderAll instanceof TagViewHolder) {
             final TagViewHolder holder = (TagViewHolder) holderAll;
@@ -307,9 +316,6 @@ public class FileMetaAdapter extends AppRecycleAdapter<FileMeta, RecyclerView.Vi
 
             bindItemClickAndLongClickListeners(holder.parent, fileMeta);
 
-            if (!AppState.get().isBorderAndShadow) {
-                paintRow(holder.parent, Color.TRANSPARENT);
-            }
 
             if (fileMeta.getIsStar() != null && fileMeta.getIsStar()) {
                 holder.starIcon.setImageResource(R.drawable.glyphicons_13_heart);
@@ -434,6 +440,7 @@ public class FileMetaAdapter extends AppRecycleAdapter<FileMeta, RecyclerView.Vi
             if (AppState.get().appTheme == AppState.THEME_DARK_OLED && tempValue2 != TEMP2_RECENT_FROM_BOOK) {
                 paintRow(holder.parent, Color.BLACK);
             }
+            showShadow(holder.parent, AppState.get().isBorderAndShadow);
 
             TxtUtils.setInkTextView(holder.title, holder.path, holder.play, holder.count);
 
@@ -722,8 +729,15 @@ public class FileMetaAdapter extends AppRecycleAdapter<FileMeta, RecyclerView.Vi
         holder.browserExt.setText(bookExt);
 
         if (holder.size != null) {
-            if (fileMeta.getPages() != null && fileMeta.getPages() != 0) {
-                holder.size.setText(fileMeta.getSizeTxt() + " (" + fileMeta.getPages() + ")");
+            final boolean estimated = PageEstimate.isEstimated(fileMeta.getPath(), fileMeta.getChild());
+            final int read = estimated ? SharedBooks.pagesRead(fileMeta.getPath()) : 0;
+            if (read > 0) {
+                // A reflowable book that has been opened: the pages it was read in
+                holder.size.setText(fileMeta.getSizeTxt() + " (" + read + ")");
+            } else if (fileMeta.getPages() != null && fileMeta.getPages() != 0) {
+                // ≈ for the standard pages of a reflowable book, which are estimated
+                String near = estimated ? "≈" : "";
+                holder.size.setText(fileMeta.getSizeTxt() + " (" + near + fileMeta.getPages() + ")");
             } else {
                 holder.size.setText(fileMeta.getSizeTxt());
 
@@ -1001,12 +1015,19 @@ public class FileMetaAdapter extends AppRecycleAdapter<FileMeta, RecyclerView.Vi
                 return true;
             }
         });
-        if (!AppState.get().isBorderAndShadow) {
-            paintRow(holder.parent, Color.TRANSPARENT);
-        }
+        holder.parent.setOnKeyListener((v, keyCode, event) -> {
+            if (keyCode != KeyEvent.KEYCODE_MENU || onMenuClickListener == null || fileMeta == null) {
+                return false;
+            }
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                onMenuClickListener.onResultRecive(fileMeta);
+            }
+            return true;
+        });
         if (AppState.get().appTheme == AppState.THEME_DARK_OLED && tempValue2 != TEMP2_RECENT_FROM_BOOK) {
             paintRow(holder.parent, Color.BLACK);
         }
+        showShadow(holder.parent, AppState.get().isBorderAndShadow);
 
         if (tempValue == TEMP_VALUE_SERIES) {
             holder.menu.setVisibility(View.GONE);
@@ -1194,6 +1215,30 @@ public class FileMetaAdapter extends AppRecycleAdapter<FileMeta, RecyclerView.Vi
      * setBackgroundColor would put a plain colour where its round-rect is, and the cover -
      * which is clipped to the card's outline - would come out square.
      */
+    /** Without borders and shadows a row keeps its card, only the shadow under it goes. */
+    static void showShadow(View row, boolean show) {
+        if (!(row instanceof CardView)) {
+            return;
+        }
+        CardView card = (CardView) row;
+        Object saved = card.getTag(R.id.cardElevation);
+        if (saved == null) {
+            saved = card.getCardElevation();
+            card.setTag(R.id.cardElevation, saved);
+        }
+        card.setCardElevation(show ? (Float) saved : 0);
+        if (show) {
+            card.setForeground(null);
+            return;
+        }
+        // a thin line takes the place of the shadow, so the card still stands off the list
+        int fill = card.getCardBackgroundColor().getDefaultColor();
+        GradientDrawable border = new GradientDrawable();
+        border.setCornerRadius(card.getRadius());
+        border.setStroke(Dips.DP_1, MagicHelper.isColorDark(fill) ? Color.argb(90, 255, 255, 255) : Color.argb(60, 0, 0, 0));
+        card.setForeground(border);
+    }
+
     private static void paintRow(View row, int color) {
         if (row instanceof CardView) {
             ((CardView) row).setCardBackgroundColor(color);

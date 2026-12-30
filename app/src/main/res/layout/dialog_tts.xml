@@ -10,37 +10,8 @@
         android:orientation="vertical"
         android:padding="2dip">
 
-        <!-- The dialog is read in two parts, chosen the way the preferences dialog chooses
-             between its own. -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <TextView
-                android:id="@+id/ttsMainTab"
-                style="@style/textLink"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:gravity="center"
-                android:lines="2"
-                android:singleLine="false"
-                android:text="@string/text_to_speech" />
-
-            <TextView
-                android:id="@+id/ttsAdvancedTab"
-                style="@style/textLink"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:gravity="center"
-                android:lines="2"
-                android:singleLine="false"
-                android:text="@string/advanced_settings" />
-        </LinearLayout>
-
+        <!-- The dialog is read in two parts: the settings in use every day, and at their foot a
+             button to the rest, which in turn has a button back. -->
         <LinearLayout
             android:id="@+id/ttsMainSection"
             android:layout_width="match_parent"
@@ -56,55 +27,85 @@
             android:textStyle="bold"
             android:visibility="gone" />
 
+        <!-- Engine, language and voice: each the system default until another is picked. The
+             rows are tagged so TintUtil.alignInRow leaves them be: the three names are one width
+             (TintUtil.sameWidth) and the values take the rest of the row, as a voice's name is long. -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center_vertical">
+            android:gravity="center_vertical"
+            android:tag="keep_widths">
 
             <TextView
-                android:id="@+id/ttsSettings"
-                style="@style/textLink"
+                android:id="@+id/ttsEngineLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:minWidth="110dip"
-                android:minEms="2"
-                android:text="@string/voice" />
+                android:paddingStart="5dip"
+                android:paddingEnd="5dip"
+                android:singleLine="true"
+                android:text="@string/engine" />
 
             <TextView
                 android:id="@+id/ttsEngine"
-                android:lines="1"
-                android:layout_width="wrap_content"
+                style="@style/textLinkDropdown"
+                android:layout_width="0dip"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:maxWidth="100dip"
+                android:ellipsize="end"
+                android:singleLine="true"
                 android:text="@string/empy" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:tag="keep_widths">
 
             <TextView
-                android:id="@+id/langLabel"
+                android:id="@+id/ttsLangLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginLeft="5dip"
-                android:layout_weight="1"
-                android:text="@string/hyphenation_language"
-                android:visibility="gone" />
+                android:paddingStart="5dip"
+                android:paddingEnd="5dip"
+                android:singleLine="true"
+                android:text="@string/language" />
 
             <TextView
-                android:lines="1"
                 android:id="@+id/ttsLang"
+                style="@style/textLinkDropdown"
+                android:layout_width="0dip"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:text="@string/empy" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:tag="keep_widths">
+
+            <TextView
+                android:id="@+id/ttsVoiceLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginLeft="10dip"
-                android:layout_weight="1"
-                android:text="@string/empy" />
+                android:paddingStart="5dip"
+                android:paddingEnd="5dip"
+                android:singleLine="true"
+                android:text="@string/voice" />
 
-            <ImageView
-                android:id="@+id/onHelp"
-                android:layout_width="@dimen/wh_button_small"
-                android:layout_height="@dimen/wh_button_small"
-                android:background="@drawable/bg_clickable"
-                android:padding="4dip"
-                android:src="@drawable/glyphicons_636_circle_info"
-                android:tint="@color/lt_grey" />
+            <TextView
+                android:id="@+id/ttsVoice"
+                style="@style/textLinkDropdown"
+                android:layout_width="0dip"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:singleLine="true"
+                android:text="@string/empy" />
         </LinearLayout>
 
         <com.foobnix.pdf.info.view.CustomSeek
@@ -145,6 +146,103 @@
             android:layout_gravity="center_horizontal"
             android:layout_marginTop="5dip" />
 
+        <!-- Music beside the book: a file from the device, or internet radio -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <!-- Each as wide as its icon and name, the pair in the middle of the row: stretched
+                 to half the row, the icon would stand at its edge, away from the name -->
+            <TextView
+                android:id="@+id/ttsPlayMusicFile"
+                style="@style/textLink"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:singleLine="false"
+                android:maxLines="2"
+                android:drawableStart="@drawable/ic_music_note"
+                android:drawablePadding="6dip"
+                android:drawableTint="?android:attr/textColorLink"
+                android:text="@string/play_a_music_file" />
+
+            <TextView
+                android:id="@+id/ttsPlayStream"
+                style="@style/textLink"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="8dip"
+                android:gravity="center"
+                android:singleLine="false"
+                android:maxLines="2"
+                android:drawableStart="@drawable/ic_radio"
+                android:drawablePadding="6dip"
+                android:drawableTint="?android:attr/textColorLink"
+                android:text="@string/radio" />
+        </LinearLayout>
+
+        <!-- Reading aloud and the MP3 and radio player both: play along with other apps rather
+             than pausing them and pausing for them -->
+        <CheckBox
+            android:id="@+id/mixWithOtherApps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/mix_with_other_apps_sound" />
+
+        <CheckBox
+            android:id="@+id/ttsHighlightReading"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/tts_highlight_reading" />
+
+        <CheckBox
+            android:id="@+id/isShowTtsPageControls"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/show_tts_buttons_at_the_bottom_of_the_page" />
+
+        <CheckBox
+            android:id="@+id/isEnalbeTTSReplacements"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/enable_replacements" />
+
+        <!-- The replacements and the text they make, on a line of their own under the box -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <TextView
+                android:id="@+id/replaces"
+                style="@style/textLink"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/replacements" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_weight="1" />
+
+            <TextView
+                android:id="@+id/showDebug"
+                style="@style/textLink"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/show" />
+
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/ttsAdvancedTab"
+            style="@style/textLink"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="5dip"
+            android:text="@string/advanced_settings" />
+
         </LinearLayout>
 
         <LinearLayout
@@ -154,13 +252,13 @@
             android:orientation="vertical"
             android:visibility="gone">
 
-
         <TextView
-            android:id="@+id/ttsPlayMusicFile"
+            android:id="@+id/ttsBackToMain"
             style="@style/textLink"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@string/play_a_music_file" />
+            android:text="@string/back" />
+
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -224,43 +322,12 @@
             android:layout_height="wrap_content"
             android:layout_marginLeft="40dip" />
 
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content">
-
-            <CheckBox
-                android:id="@+id/isEnalbeTTSReplacements"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/enable" />
-
-            <TextView
-                android:id="@+id/replaces"
-                style="@style/textLink"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/replacements" />
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_weight="1" />
-
-            <TextView
-                android:id="@+id/showDebug"
-                style="@style/textLink"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/show" />
-
-        </LinearLayout>
-
         <CheckBox
-            android:id="@+id/allowOtherMusic"
+            android:id="@+id/ttsPauseAfterParagraph"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="@string/allow_other_music_to_play" />
+            android:text="@string/pause_after_paragraph" />
+
 
 
         <CheckBox
@@ -270,28 +337,20 @@
             android:text="@string/turn_the_page_on_the_last_word" />
 
         <CheckBox
-            android:id="@+id/stopReadingOnCall"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/pause_reading_if_the_incoming_call_or_other_sounds" />
-
-        <CheckBox
             android:id="@+id/isFastBookmarkByTTS"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="@string/quick_bookmark_by_the_headset" />
-
-        <CheckBox
-            android:id="@+id/isShowTtsPageControls"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="@string/show_tts_buttons_at_the_bottom_of_the_page" />
 
         <TextView
             android:id="@+id/ttsSkeakToFile"
             style="@style/textLink"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:drawableStart="@drawable/ic_mic"
+            android:drawablePadding="6dip"
+            android:drawableTint="?android:attr/textColorLink"
             android:text="@string/speak_into_file_wav" />
         </LinearLayout>
     </LinearLayout>

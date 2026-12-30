@@ -52,7 +52,7 @@
                         android:layout_height="match_parent"
                         android:layout_weight="1">
 
-                        <androidx.viewpager.widget.ViewPager
+                        <com.foobnix.ui2.RemoteViewPager
                             android:id="@+id/pager"
                             android:layout_width="match_parent"
                             android:layout_height="match_parent" />
@@ -101,6 +101,7 @@
                             android:layout_marginBottom="8dip"
                             android:visibility="gone" />
 
+
                     </FrameLayout>
 
                     <FrameLayout
@@ -113,8 +114,10 @@
                 </LinearLayout>
 
 
+                <!-- Capturing this settings tree blocks the first frames of the slide. -->
                 <FrameLayout
                     android:id="@+id/left_drawer"
+                    android:importantForContentCapture="noExcludeDescendants"
                     android:layout_width="wrap_content"
                     android:layout_height="match_parent"
                     android:layout_gravity="start"
@@ -131,6 +134,8 @@
             <TextView
                 android:id="@+id/toastBrightnessText"
                 android:layout_width="wrap_content"
+                android:gravity="center_vertical"
+                android:includeFontPadding="false"
                 android:layout_height="wrap_content"
                 android:layout_centerInParent="true"
                 android:background="@drawable/bg_my_toast"

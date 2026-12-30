@@ -1,5 +1,6 @@
 package com.foobnix.model;
 
+import com.foobnix.pdf.info.Playlists;
 import static com.foobnix.model.AppProfile.SYNC_FOLDER_DEVICE_PROFILE;
 
 import android.net.Uri;
@@ -79,15 +80,18 @@ public class AppData {
             return;
         }
 
-        String in = IO.readString(file);
-        if (TxtUtils.isEmpty(in)) {
-            return;
-        }
-
         try {
-            JSONArray array = new JSONArray(in);
+            // A list cut short keeps its whole items, and a copy of itself: read as empty, the
+            // next change wrote the list back with only that change in it.
+            JSONArray array = IO.readJsonArray(file);
             for (int i = 0; i < array.length(); i++) {
-                final LinkedJSONObject it = array.getJSONObject(i);
+                final LinkedJSONObject it = array.optJSONObject(i);
+                if (it == null) {
+                    // Not an entry: only it is passed over, not all that follow, which the next
+                    // change would have deleted from the file
+                    LOG.d("readSimpleMeta skip", file, i);
+                    continue;
+                }
                 SimpleMeta meta = new SimpleMeta();
                 meta.name = it.optString(SimpleMeta.JSON_NAME);
                 meta.path = it.optString(SimpleMeta.JSON_PATH);
@@ -184,14 +188,17 @@ public class AppData {
     }
 
     public void add(SimpleMeta s, File file) {
-        recentCacheTime = 0;
-        List<SimpleMeta> current = getSimpleMeta(file);
-
         final SimpleMeta syncMeta = SimpleMeta.SyncSimpleMeta(s);
-        current.remove(syncMeta);
-        current.add(syncMeta);
+        // Read and written in one step: a book opened is added on a thread of its own
+        synchronized (this) {
+            recentCacheTime = 0;
+            List<SimpleMeta> current = getSimpleMeta(file);
+            current.remove(syncMeta);
+            current.add(syncMeta);
 
-        writeSimpleMeta(current, file);
+            writeSimpleMeta(current, file);
+            recentCacheTime = 0;
+        }
         LOG.d("Objects-save-add", "SAVE Recent", s.getPath(), file.getPath(), s.time);
         RecentUpates.updateAll();
     }
@@ -204,21 +211,23 @@ public class AppData {
     }
 
     public void removeAll(FileMeta meta, String name) {
-        recentCacheTime = 0;
-        final List<File> allFiles = AppProfile.getAllFiles(name);
-        for (File file : allFiles) {
-            List<SimpleMeta> res = getSimpleMeta(file);
-            boolean find = false;
-            final Iterator<SimpleMeta> iterator = res.iterator();
-            while (iterator.hasNext()) {
-                SimpleMeta it = iterator.next();
-                if (ExtUtils.getFileName(it.getPath()).equals(ExtUtils.getFileName(meta.getPath()))) {
-                    iterator.remove();
-                    find = true;
+        synchronized (this) {
+            recentCacheTime = 0;
+            final List<File> allFiles = AppProfile.getAllFiles(name);
+            for (File file : allFiles) {
+                List<SimpleMeta> res = getSimpleMeta(file);
+                boolean find = false;
+                final Iterator<SimpleMeta> iterator = res.iterator();
+                while (iterator.hasNext()) {
+                    SimpleMeta it = iterator.next();
+                    if (ExtUtils.getFileName(it.getPath()).equals(ExtUtils.getFileName(meta.getPath()))) {
+                        iterator.remove();
+                        find = true;
+                    }
                 }
-            }
-            if (find) {
-                writeSimpleMeta(res, file);
+                if (find) {
+                    writeSimpleMeta(res, file);
+                }
             }
         }
         RecentUpates.updateAll();
@@ -264,6 +273,53 @@ public class AppData {
         return result;
     }
 
+    /**
+     * A book was moved to another folder on this device. Its place and its bookmarks are kept by
+     * the file's name, but the favorites, the recent and the taken out books, the tags and the
+     * playlists name the whole path, and lost it.
+     */
+    public synchronized void moveBook(String from, String to) {
+        for (File list : new File[]{AppProfile.syncFavorite, AppProfile.syncRecent, AppProfile.syncExclude}) {
+            final List<SimpleMeta> books = getSimpleMeta(list);
+            final List<SimpleMeta> moved = new ArrayList<>();
+            boolean changed = false;
+            for (SimpleMeta book : books) {
+                if (from.equals(book.getPath())) {
+                    book.setPath(to);
+                    changed = true;
+                }
+                if (!moved.contains(book)) {
+                    moved.add(book);
+                }
+            }
+            if (changed) {
+                writeSimpleMeta(moved, list);
+            }
+        }
+        recentCacheTime = 0;
+        Tags2.moveFile(from, to);
+        for (String playlist : Playlists.getAllPlaylists()) {
+            final List<String> items = Playlists.getPlaylistItems(playlist);
+            if (Collections.replaceAll(items, from, to)) {
+                Playlists.updatePlaylist(playlist, items);
+            }
+        }
+
+        final FileMeta old = AppDB.get().load(from);
+        final FileMeta meta = FileMetaCore.createMetaIfNeed(to, old == null || !Boolean.FALSE.equals(old.getIsSearchBook()));
+        if (old != null && meta != null) {
+            meta.setIsStar(old.getIsStar());
+            meta.setIsStarTime(old.getIsStarTime());
+            meta.setIsRecent(old.getIsRecent());
+            meta.setIsRecentTime(old.getIsRecentTime());
+            meta.setIsRecentProgress(old.getIsRecentProgress());
+            meta.setTag(old.getTag());
+            AppDB.get().update(meta);
+        }
+        AppDB.get().deleteBy(from);
+        RecentUpates.updateAll();
+    }
+
     public void addRecent(SimpleMeta simpleMeta) {
         if (simpleMeta.time == 0) {
             simpleMeta.time = System.currentTimeMillis();
@@ -302,6 +358,13 @@ public class AppData {
         List<FileMeta> res = new ArrayList<>();
 
         SearchCore.search(res, AppProfile.SYNC_FOLDER_BOOKS, ExtUtils.browseExts);
+
+        // The search gives a file name and nothing else: a row needs the book's title and author,
+        // and its progress, which may have just come from another device
+        for (int i = 0; i < res.size(); i++) {
+            res.set(i, FileMetaCore.createMetaIfNeed(res.get(i).getPath(), true));
+        }
+        SharedBooks.updateProgress(res, false, LIMIT);
 
         Collections.sort(res, FileMetaComparators.BY_SYNC_DATE);
         Collections.reverse(res);

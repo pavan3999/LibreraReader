@@ -2,6 +2,7 @@ package com.foobnix.ui2;
 
 import android.provider.DocumentsContract;
 import android.app.Activity;
+import android.os.Looper;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
@@ -23,20 +24,27 @@ import com.foobnix.ext.DocxExtractor;
 import com.foobnix.ext.EbookMeta;
 import com.foobnix.ext.EpubExtractor;
 import com.foobnix.ext.Fb2Extractor;
+import com.foobnix.ext.LitExtract;
+import com.foobnix.ext.chm.ChmToEpub;
 import com.foobnix.ext.MobiExtract;
+import com.foobnix.ext.PageEstimate;
 import com.foobnix.ext.PdfExtract;
 import com.foobnix.ext.PubDate;
 import com.foobnix.model.AppState;
 import com.foobnix.pdf.info.Clouds;
 import com.foobnix.pdf.info.ExtUtils;
+import com.foobnix.pdf.search.activity.msg.UpdateAllFragments;
 
 import org.ebookdroid.BookType;
+import org.ebookdroid.common.settings.books.SharedBooks;
 import org.ebookdroid.droids.FolderContext;
+import org.greenrobot.eventbus.EventBus;
 import org.jsoup.Jsoup;
 import org.jsoup.safety.Safelist;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class FileMetaCore {
 
@@ -56,6 +64,9 @@ public class FileMetaCore {
             String path = a.getIntent().getData().getPath();
 
             LOG.d("checkOrCreateMetaInfo", path);
+            if (isMetaLater(path)) {
+                return; // the vertical view reads it in the background, see ViewerActivityController
+            }
             if (new File(path).isFile()) {
                 FileMeta fileMeta = AppDB.get().getOrCreate(path);
                 if (fileMeta.getState() != FileMetaCore.STATE_FULL) {
@@ -71,6 +82,19 @@ public class FileMetaCore {
         } catch (Exception e) {
             LOG.e(e);
         }
+    }
+
+    /**
+     * Whether the book's metadata waits for the book itself to open. A PDF's or a DjVu's is read by
+     * the engine that draws the pages, under the one lock everything drawn waits for: on the main
+     * thread, as the reader opened, that froze it (ANR in VerticalViewActivity.onCreate, 10.2.51).
+     * A text book's is read out of its file, and its language is needed to lay it out.
+     */
+    public static boolean isMetaLater(String path) {
+        if (path == null || Looper.myLooper() != Looper.getMainLooper() || !(BookType.PDF.is(path) || BookType.DJVU.is(path))) {
+            return false;
+        }
+        return AppDB.get().getOrCreate(path).getState() != STATE_FULL;
     }
 
     public static void createMetaIfNeedSafe(String path, final boolean isSearhcBook) {
@@ -122,13 +146,21 @@ public class FileMetaCore {
 
     public static String getBookOverview(String path) {
         String info = "";
+        File workDir = null;
         try {
 
             if (CalirbeExtractor.isCalibre(path)) {
                 return CalirbeExtractor.getBookOverview(path);
             }
 
-            path = CacheZipUtils.extracIfNeed(path, CacheDir.ZipApp).unZipPath;
+            // Unpacked into a folder of its own, not the shared ZipApp: there the next archive
+            // unpacked - a cover, another book's title - emptied it while it was being read, and
+            // another book's description or none came back. Not the shared lock either: the
+            // book's sheet asks on the main thread, which would wait on every cover being read.
+            if (ExtUtils.isZip(path)) {
+                workDir = CacheZipUtils.newWorkDir();
+                path = CacheZipUtils.extracIfNeed(path, workDir).unZipPath;
+            }
 
             if (BookType.EPUB.is(path)) {
                 info = EpubExtractor.get().getBookOverview(path);
@@ -136,6 +168,8 @@ public class FileMetaCore {
                 info = Fb2Extractor.get().getBookOverview(path);
             } else if (BookType.MOBI.is(path)) {
                 info = MobiExtract.getBookOverview(path);
+            } else if (BookType.LIT.is(path)) {
+                info = LitExtract.getBookOverview(path);
             } else if (BookType.DJVU.is(path)) {
                 info = DjvuExtract.getBookOverview(path);
             } else if (BookType.PDF.is(path)) {
@@ -154,6 +188,8 @@ public class FileMetaCore {
             }
         } catch (Exception e) {
             LOG.e(e);
+        } finally {
+            CacheZipUtils.removeWorkDir(workDir);
         }
         return info;
     }
@@ -205,6 +241,7 @@ public class FileMetaCore {
                     UnZipRes res = CacheZipUtils.extracIfNeed(path, folder);
                     if (extract) {
                         ebookMeta = getEbookMeta(path, res.unZipPath, res.entryName);
+                        estimatePages(ebookMeta, res.unZipPath);
                     }
                     ebookMeta.setUnzipPath(res.unZipPath);
                 } finally {
@@ -213,6 +250,7 @@ public class FileMetaCore {
             } else {
                 if (extract) {
                     ebookMeta = getEbookMeta(path, path, null);
+                    estimatePages(ebookMeta, path);
                 }
                 ebookMeta.setUnzipPath(path);
             }
@@ -222,6 +260,137 @@ public class FileMetaCore {
         }
         return ebookMeta;
 
+    }
+
+    /**
+     * {@link #getEbookMeta(String, CacheDir, boolean)} for the library scan, which reads in several
+     * threads: an archive is unpacked into the thread's own folder, without the shared lock.
+     */
+    public EbookMeta getEbookMetaIn(String path, File unzipDir) {
+        return getEbookMetaIn(path, unzipDir, true);
+    }
+
+    /** The same, reading the book's details only if asked: just unpacked otherwise. */
+    public EbookMeta getEbookMetaIn(String path, File unzipDir, boolean extract) {
+        if (Clouds.isCacheFileExist(path)) {
+            path = Clouds.getCacheFile(path).getPath();
+        }
+        EbookMeta ebookMeta = EbookMeta.Empty();
+        try {
+            if (ExtUtils.isZip(path)) {
+                UnZipRes res = CacheZipUtils.extracIfNeed(path, unzipDir);
+                if (extract) {
+                    ebookMeta = getEbookMeta(path, res.unZipPath, res.entryName);
+                    estimatePages(ebookMeta, res.unZipPath);
+                }
+                ebookMeta.setUnzipPath(res.unZipPath);
+            } else {
+                if (extract) {
+                    ebookMeta = getEbookMeta(path, path, null);
+                    estimatePages(ebookMeta, path);
+                }
+                ebookMeta.setUnzipPath(path);
+            }
+        } catch (Exception e) {
+            LOG.w(e);
+        }
+        return ebookMeta;
+    }
+
+    /** A reflowable book has no pages of its own: it is given the standard pages its text fills. */
+    private static void estimatePages(EbookMeta ebookMeta, String unZipPath) {
+        if (ebookMeta.getPagesCount() == 0 && PageEstimate.isEstimated(unZipPath)) {
+            ebookMeta.setPagesCount(PageEstimate.of(unZipPath, ebookMeta.getLang(), ebookMeta.getTitle() + " " + ebookMeta.getAuthor()));
+        }
+    }
+
+    /**
+     * The pages of a book, read as the scan reads them when it has none yet, and kept. Not on the
+     * main thread: a PDF or DjVu is opened for them.
+     */
+    public static int pagesOf(FileMeta meta) {
+        if (meta.getPages() != null && meta.getPages() > 0) {
+            return meta.getPages();
+        }
+        if (meta.getPages() != null && PageEstimate.isEstimated(meta.getPath(), meta.getChild())) {
+            // Read before, and nothing found
+            return 0;
+        }
+        try {
+            if (ExtUtils.isExteralSD(meta.getPath()) || !new File(meta.getPath()).isFile()) {
+                return 0;
+            }
+            int pages = get().getEbookMeta(meta.getPath(), CacheDir.ZipApp, true).getPagesCount();
+            if (pages > 0 || PageEstimate.isEstimated(meta.getPath(), meta.getChild())) {
+                meta.setPages(pages);
+                AppDB.get().update(meta);
+            }
+            return pages;
+        } catch (Exception e) {
+            LOG.e(e);
+            return 0;
+        }
+    }
+
+    private static final AtomicBoolean estimatingPages = new AtomicBoolean();
+
+    /**
+     * {@link #estimateMissingPages()} on a thread of its own: a library read before the pages
+     * were estimated has every book to read, minutes of work, and the app's shared threads are
+     * wanted meanwhile.
+     */
+    public static void startEstimatingMissingPages() {
+        if (!estimatingPages.compareAndSet(false, true)) {
+            return;
+        }
+        Thread thread = new Thread(() -> {
+            try {
+                estimateMissingPages();
+            } catch (Exception e) {
+                LOG.e(e);
+            } finally {
+                estimatingPages.set(false);
+            }
+        }, "estimate-pages");
+        thread.setPriority(Thread.MIN_PRIORITY);
+        thread.start();
+    }
+
+    /**
+     * The books with no pages yet in a format whose pages are estimated: read before the estimate
+     * was made, or opened in a version that kept the pages of their layout instead. A book that
+     * cannot be read is given 0, so it is not read again.
+     */
+    public static void estimateMissingPages() {
+        int updated = 0;
+        for (FileMeta meta : AppDB.get().getAllWithoutPages()) {
+            if (BooksService.isRunning) {
+                // The scan reads every book again, and estimates them as it does
+                return;
+            }
+            String path = meta.getPath();
+            if (!PageEstimate.isEstimated(path, meta.getChild()) || ExtUtils.isExteralSD(path) || !new File(path).isFile()) {
+                continue;
+            }
+            String unZipPath = path;
+            if (ExtUtils.isZip(path)) {
+                CacheZipUtils.cacheLock.lock();
+                try {
+                    unZipPath = CacheZipUtils.extracIfNeed(path, CacheDir.ZipApp).unZipPath;
+                    meta.setPages(PageEstimate.of(unZipPath, meta.getLang(), meta.getTitle() + " " + meta.getAuthor()));
+                } finally {
+                    CacheZipUtils.cacheLock.unlock();
+                }
+            } else {
+                meta.setPages(PageEstimate.of(unZipPath, meta.getLang(), meta.getTitle() + " " + meta.getAuthor()));
+            }
+            AppDB.get().update(meta);
+            updated++;
+        }
+        LOG.d("estimateMissingPages", updated);
+        if (updated > 0 && AppState.get().sortBy == AppDB.SORT_BY.PAGES.getIndex()) {
+            EventBus.getDefault().post(new UpdateAllFragments());
+        }
     }
 
     private EbookMeta getEbookMeta(String path, String unZipPath, String child) throws IOException {
@@ -248,6 +417,12 @@ public class FileMetaCore {
             ebookMeta = Fb2Extractor.get().getBookMetaInformation(unZipPath);
         } else if (BookType.MOBI.is(unZipPath)) {
             ebookMeta = MobiExtract.getBookMetaInformation(unZipPath, true);
+        } else if (BookType.LIT.is(unZipPath)) {
+            ebookMeta = LitExtract.getBookMetaInformation(unZipPath, true);
+        } else if (BookType.CHM.is(unZipPath)) {
+            final String[] chm = ChmToEpub.getTitleAndLanguage(new File(unZipPath));
+            ebookMeta.setTitle(chm[0]);
+            ebookMeta.setLang(chm[1]);
         } else if (BookType.DJVU.is(unZipPath)) {
             ebookMeta = DjvuExtract.getBookMetaInformation(unZipPath);
         } else if (BookType.DOCX.is(unZipPath)) {
@@ -277,6 +452,11 @@ public class FileMetaCore {
             ebookMeta.setPagesCount(FolderContext.getPageCount(unZipPath));
         }
 
+        return complete(ebookMeta, path, unZipPath, fileName, fileNameOriginal);
+    }
+
+    /** What every book's meta is finished with: series, a title out of the file name, the year. */
+    private EbookMeta complete(EbookMeta ebookMeta, String path, String unZipPath, String fileName, String fileNameOriginal) {
         try {
             String sequence = ebookMeta.getSequence();
             if (sequence != null && sequence.contains(",")) {
@@ -340,7 +520,17 @@ public class FileMetaCore {
         fileMeta.setLang(TxtUtils.toLowerCase(meta.getLang()));
         fileMeta.setKeyword(replaceComma(meta.getKeywords()));
         int pagesCount = meta.getPagesCount();
-        if (pagesCount != 0) {
+        if (PageEstimate.isEstimated(meta.getUnzipPath())) {
+            // Read before: the pages it was read in, not the estimate, as when it was opened
+            SharedBooks.preloadAll();
+            final int read = SharedBooks.pagesRead(fileMeta.getPath());
+            if (read > 0) {
+                pagesCount = read;
+            }
+        }
+        // An estimated book is given its pages even when there are none to give: 0 is "read, and
+        // not to be read again" to estimateMissingPages(), where null is "not read yet"
+        if (pagesCount != 0 || PageEstimate.isEstimated(meta.getUnzipPath())) {
             fileMeta.setPages(pagesCount);
         }
 
@@ -421,7 +611,8 @@ public class FileMetaCore {
     /**
      * Reads a book's author, series and the rest out of a document on added storage. The readers
      * want a file, so the book is copied out, read and the copy thrown away at once - a library on
-     * added storage then costs one book of disk at a time instead of all of them.
+     * added storage then costs one book of disk at a time instead of all of them. A comic is the
+     * exception: it is read in place.
      */
     public void udpateFullMetaSaf(Context c, FileMeta fileMeta) {
         if (c == null || fileMeta == null) {
@@ -429,6 +620,18 @@ public class FileMetaCore {
         }
         if (TxtUtils.isEmpty(fileMeta.getTitle()) || fileMeta.getState() == null) {
             upadteBasicMetaSaf(c, fileMeta);
+        }
+        String name = fileMeta.getTitle();
+        // A comic is read in place, through the provider's descriptor, without a copy
+        if (name != null && (BookType.CBZ.is(name) || BookType.CBR.is(name))) {
+            EbookMeta comic = CbzCbrExtractor.getBookMetaInformation(fileMeta.getPath());
+            if (comic.getPagesCount() > 0) {
+                udpateFullMeta(fileMeta, complete(comic, name, name, name, name));
+                if (TxtUtils.isEmpty(fileMeta.getTitle())) {
+                    fileMeta.setTitle(name);
+                }
+                return;
+            }
         }
         File copy = CacheZipUtils.getSafScanCopy(c, fileMeta.getPath(), fileMeta.getTitle());
         if (copy == null) {

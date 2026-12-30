@@ -30,7 +30,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.speech.tts.TextToSpeech.OnInitListener;
 import android.text.Html;
 import android.text.format.DateFormat;
 import android.view.Gravity;
@@ -74,6 +73,7 @@ import android.widget.TextView;
 import android.widget.TextView.OnEditorActionListener;
 import android.widget.Toast;
 
+import androidx.core.content.ContextCompat;
 import androidx.fragment.app.FragmentActivity;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -109,9 +109,15 @@ import com.foobnix.model.AppState;
 import com.foobnix.model.SimpleMeta;
 import com.foobnix.opds.OPDS;
 import com.foobnix.pdf.SlidingTabLayout;
+import com.foobnix.pdf.info.Engines;
+import com.foobnix.pdf.info.EpubEngineMenu;
+import com.foobnix.pdf.info.AnnotationsSaveMenu;
+import com.foobnix.pdf.info.PdfEngineMenu;
 import com.foobnix.pdf.info.AppsConfig;
 import com.foobnix.model.AppAnnotation;
 import com.foobnix.pdf.info.AnnotationsData;
+import com.foobnix.pdf.search.activity.msg.MessageEditMark;
+import com.foobnix.pdf.info.AnnotationsFinder;
 import com.foobnix.pdf.info.BookmarksData;
 import com.foobnix.pdf.info.DictsHelper;
 import com.foobnix.pdf.info.ExtUtils;
@@ -146,10 +152,16 @@ import com.foobnix.pdf.search.activity.msg.FlippingStop;
 import com.foobnix.pdf.search.activity.msg.InvalidateMessage;
 import com.foobnix.pdf.search.activity.msg.MovePageAction;
 import com.foobnix.pdf.search.menu.MenuBuilderM;
+import com.foobnix.pdf.search.menu.PageEffect;
 import com.foobnix.pdf.search.view.ProgressTask;
 import com.foobnix.sys.TempHolder;
+import com.foobnix.tts.ReadingHighlight;
+import com.foobnix.tts.StreamDialog;
+import com.foobnix.tts.StreamPlaylist;
 import com.foobnix.tts.TTSControlsView;
 import com.foobnix.tts.TTSEngine;
+import com.foobnix.tts.TtsVoicePicker;
+import com.foobnix.tts.TTSRecordDialog;
 import com.foobnix.tts.TTSService;
 import com.foobnix.tts.TTSTracks;
 import com.foobnix.tts.TtsStatus;
@@ -164,6 +176,7 @@ import com.foobnix.ui2.fragment.SearchFragment2;
 import com.foobnix.ui2.fragment.UIFragment;
 import com.jmedeisis.draglinearlayout.DragLinearLayout;
 
+import org.ebookdroid.droids.foliate.codec.FoliateContext;
 import org.ebookdroid.droids.foliate.codec.FoliateDocument;
 import org.ebookdroid.BookType;
 import org.ebookdroid.common.settings.CoreSettings;
@@ -182,15 +195,74 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.IntConsumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
 
 public class DragingDialogs {
+
+    /**
+     * Some systems (MIUI, ColorOS) cap the windows an app may have, and a menu over the selection
+     * dialog, its web view and the reader can go past it: IllegalStateException "window count is
+     * over max". The menu is not shown then, rather than the app closing.
+     */
+    static void showPopup(android.widget.PopupMenu popupMenu) {
+        try {
+            popupMenu.show();
+        } catch (RuntimeException e) {
+            LOG.e(e);
+        }
+    }
     public final static int PREF_WIDTH = 330;
     public final static int PREF_HEIGHT = 560;
     public static final String EDIT_COLORS_PANEL = "editColorsPanel";
     static String lastSearchText = "";
+
+    /**
+     * A choice beside its name while both fit their line whole, otherwise on a line of its own
+     * under it, at the end: the name was squeezed a word a line by a long choice.
+     */
+    static void fitBesideName(final ViewGroup row, final ViewGroup top, final TextView name, final TextView choice) {
+        row.post(() -> {
+            final int width = top.getWidth();
+            if (width == 0) {
+                return;
+            }
+            choice.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            final ViewGroup.MarginLayoutParams nameLp = (ViewGroup.MarginLayoutParams) name.getLayoutParams();
+            final int nameWidth = (int) Math.ceil(name.getPaint().measureText(name.getText().toString()))
+                    + name.getCompoundPaddingLeft() + name.getCompoundPaddingRight() + nameLp.leftMargin;
+            int used = 0;
+            for (int i = 0; i < top.getChildCount(); i++) {
+                final View child = top.getChildAt(i);
+                if (child != name && child != choice && child.getVisibility() != View.GONE) {
+                    used += child.getWidth();
+                }
+            }
+            // The margins the button pass gives every value button, kept wherever it goes
+            final int[] margins = {Dips.DP_8, Dips.DP_4, Dips.DP_8, Dips.DP_4};
+            final boolean fits = used + nameWidth + margins[0] + choice.getMeasuredWidth() + margins[2]
+                    <= width - top.getPaddingLeft() - top.getPaddingRight();
+            final ViewGroup parent = (ViewGroup) choice.getParent();
+            if (fits && parent != top) {
+                parent.removeView(choice);
+                final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.setMargins(margins[0], margins[1], margins[2], margins[3]);
+                top.addView(choice, lp);
+            } else if (!fits && parent != row) {
+                parent.removeView(choice);
+                final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.setMargins(margins[0], margins[1], margins[2], margins[3] + Dips.DP_4);
+                lp.gravity = Gravity.END;
+                row.addView(choice, lp);
+            }
+        });
+    }
 
     public static void sample(final FrameLayout anchor, final DocumentController controller) {
         if (controller == null) {
@@ -877,30 +949,9 @@ public class DragingDialogs {
                 final TextView timerTime = view.findViewById(R.id.timerTime);
 
                 final TextView timerStart = view.findViewById(R.id.timerStart);
+                // Marked by their icons, a note and a radio (dialog_tts.xml)
                 final TextView ttsPlayMusicFile = view.findViewById(R.id.ttsPlayMusicFile);
-                ttsPlayMusicFile.setText("▶ " + ttsPlayMusicFile.getText());
-
-                view.findViewById(R.id.onHelp).setOnClickListener(new OnClickListener() {
-                    @Override public void onClick(final View v) {
-                        MyPopupMenu menu = new MyPopupMenu(v);
-                        for (final String key : AppState.TTS_ENGINES.keySet()) {
-                            menu.getMenu().add(key).setOnMenuItemClickListener(new OnMenuItemClickListener() {
-                                @Override public boolean onMenuItemClick(MenuItem item) {
-                                    String value = AppState.TTS_ENGINES.get(key);
-                                    String play = value.replace("https://play.google.com/store/apps/details?",
-                                                                "market://details?");
-                                    try {
-                                        Urls.open(v.getContext(), play);
-                                    } catch (Exception e) {
-                                        Urls.open(v.getContext(), value);
-                                    }
-                                    return false;
-                                }
-                            });
-                        }
-                        menu.show();
-                    }
-                });
+                final TextView ttsPlayStream = view.findViewById(R.id.ttsPlayStream);
 
                 final TTSControlsView tts = view.findViewById(R.id.ttsActive);
                 tts.setBackgroundColor(Color.TRANSPARENT);
@@ -915,7 +966,8 @@ public class DragingDialogs {
                 TextView ttsSkeakToFile = view.findViewById(R.id.ttsSkeakToFile);
 
                 final TextView ttsLang = view.findViewById(R.id.ttsLang);
-                // TxtUtils.underlineTextView(ttsLang);
+                final TtsVoicePicker voicePicker =
+                        new TtsVoicePicker(activity, textEngine, ttsLang, view.findViewById(R.id.ttsVoice));
 
                 final TextView ttsPauseDuration = view.findViewById(R.id.ttsPauseDuration);
                 if (AppState.get().ttsPauseDuration > 1000) {
@@ -960,8 +1012,6 @@ public class DragingDialogs {
                         popupMenu.show();
                     }
                 });
-
-                ttsLang.setVisibility(TxtUtils.visibleIf(Build.VERSION.SDK_INT >= 21));
 
                 timerTime.setText(
                         AppState.get().ttsTimer + " " + controller.getString(R.string.minutes).toLowerCase(Locale.US));
@@ -1016,32 +1066,9 @@ public class DragingDialogs {
                 ttsPage.setVisibility(View.GONE);
                 timerStart.setVisibility(View.GONE);
 
-                TTSEngine.get().getTTS(new OnInitListener() {
-                    @Override public void onInit(int status) {
-                        textEngine.setText(TTSEngine.get().getCurrentEngineName());
-                        ttsLang.setText(TTSEngine.get().getCurrentLang());
-                        TxtUtils.bold(ttsLang);
-                    }
-                });
-
-                textEngine.setText(TTSEngine.get().getCurrentEngineName());
-                ttsLang.setText(TTSEngine.get().getCurrentLang());
-                TxtUtils.bold(ttsLang);
-
-                View ttsSettings = view.findViewById(R.id.ttsSettings);
-                textEngine.setOnClickListener((v) -> ttsSettings.performClick());
-                ttsLang.setOnClickListener((v) -> ttsSettings.performClick());
-
-                TxtUtils.underlineTextView(ttsSettings).setOnClickListener(new OnClickListener() {
-                    @Override public void onClick(View v) {
-                        try {
-                            TTSService.openSettingsIntent(activity);
-                        } catch (Exception e) {
-                            Toast.makeText(activity, e.getMessage(), Toast.LENGTH_LONG).show();
-                            LOG.e(e);
-                        }
-                    }
-                });
+                // Engine, language and voice, each the system default until another is picked;
+                // the system's own TTS settings are in the title's menu
+                voicePicker.bind();
 
                 final CustomSeek seekBarSpeed = view.findViewById(R.id.seekBarSpeed);
                 seekBarSpeed.init(0, 600, (int) (AppState.get().ttsSpeed * 100));
@@ -1101,6 +1128,16 @@ public class DragingDialogs {
                 // than from a button standing among the settings it puts back.
                 setTitlePopupIcon(R.drawable.glyphicons_498_more_vertical);
                 titlePopupMenu = new MyPopupMenu(controller.getActivity(), null);
+                // The system's own settings for its engines and voices
+                titlePopupMenu.getMenu().add(R.string.system_tts_settings).setOnMenuItemClickListener(item -> {
+                    try {
+                        TTSService.openSettingsIntent(activity);
+                    } catch (Exception e) {
+                        Toast.makeText(activity, R.string.msg_unexpected_error, Toast.LENGTH_LONG).show();
+                        LOG.e(e);
+                    }
+                    return false;
+                });
                 titlePopupMenu.getMenu()
                               .add(controller.getString(R.string.restore_defaults_short))
                               .setOnMenuItemClickListener(item -> {
@@ -1118,13 +1155,10 @@ public class DragingDialogs {
                                                                   AppState.get().ttsPitch = (float) 1.0;
                                                                   AppState.get().ttsSpeed = (float) 1.0;
 
-                                                                  TTSEngine.get().shutdown();
-                                                                  TTSEngine.get().getTTS();
-
-                                                                  textEngine.setText(TTSEngine.get()
-                                                                                              .getCurrentEngineName());
-                                                                  ttsLang.setText(TTSEngine.get().getCurrentLang());
-                                                                  // TxtUtils.underlineTextView(textEngine);
+                                                                  AppState.get().ttsEngine = "";
+                                                                  AppState.get().ttsLanguage = "";
+                                                                  AppState.get().ttsVoice = "";
+                                                                  voicePicker.rebind();
 
                                                                   AppState.get().ttsSentecesDivs =
                                                                           AppState.TTS_PUNCUATIONS;
@@ -1134,14 +1168,6 @@ public class DragingDialogs {
                                 return false;
                             });
                 //
-
-                CheckBox stopReadingOnCall = view.findViewById(R.id.stopReadingOnCall);
-                stopReadingOnCall.setChecked(AppState.get().stopReadingOnCall);
-                stopReadingOnCall.setOnCheckedChangeListener(new OnCheckedChangeListener() {
-                    @Override public void onCheckedChanged(final CompoundButton buttonView, final boolean isChecked) {
-                        AppState.get().stopReadingOnCall = isChecked;
-                    }
-                });
 
                 // read by sentences
                 ttsSentecesDivs.setText(AppState.get().ttsSentecesDivs);
@@ -1163,6 +1189,20 @@ public class DragingDialogs {
                     }
                 });
 
+                CheckBox ttsPauseAfterParagraph = view.findViewById(R.id.ttsPauseAfterParagraph);
+                ttsPauseAfterParagraph.setChecked(AppState.get().ttsPauseAfterParagraph);
+                ttsPauseAfterParagraph.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                    AppState.get().ttsPauseAfterParagraph = isChecked;
+                    TTSEngine.get().stop();
+                });
+
+                CheckBox ttsHighlightReading = view.findViewById(R.id.ttsHighlightReading);
+                ttsHighlightReading.setChecked(AppState.get().isTTSHighlightReading);
+                ttsHighlightReading.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                    AppState.get().isTTSHighlightReading = isChecked;
+                    ReadingHighlight.redraw();
+                });
+
                 CheckBox isEnalbeTTSReplacements = view.findViewById(R.id.isEnalbeTTSReplacements);
                 isEnalbeTTSReplacements.setChecked(AppState.get().isEnalbeTTSReplacements);
                 isEnalbeTTSReplacements.setOnCheckedChangeListener(new OnCheckedChangeListener() {
@@ -1178,11 +1218,13 @@ public class DragingDialogs {
                         Dialogs.replaceTTSDialog(activity);
                     }
                 });
-                CheckBox allowOtherMusic = view.findViewById(R.id.allowOtherMusic);
-                allowOtherMusic.setChecked(AppState.get().allowOtherMusic);
-                allowOtherMusic.setOnCheckedChangeListener(new OnCheckedChangeListener() {
+                // One setting for reading aloud and for the MP3 and radio player
+                CheckBox mixWithOtherApps = view.findViewById(R.id.mixWithOtherApps);
+                mixWithOtherApps.setChecked(AppState.get().mixWithOtherApps);
+                mixWithOtherApps.setOnCheckedChangeListener(new OnCheckedChangeListener() {
                     @Override public void onCheckedChanged(final CompoundButton buttonView, final boolean isChecked) {
-                        AppState.get().allowOtherMusic = isChecked;
+                        AppState.get().mixWithOtherApps = isChecked;
+                        TTSEngine.get().mixChanged();
                     }
                 });
 
@@ -1223,8 +1265,13 @@ public class DragingDialogs {
                 ttsPlayMusicFile.setOnClickListener(new OnClickListener() {
                     @Override public void onClick(View v) {
 
+                        // in the folder of the music file chosen for this book, if it is still there
+                        final File bookMp3 = new File(BookCSS.get().mp3FileGet());
+                        final File bookMp3Folder = bookMp3.getParentFile();
                         ChooserDialogFragment.chooseFileorFolder((FragmentActivity) controller.getActivity(),
-                                                                 controller.getString(R.string.open_file))
+                                                                 controller.getString(R.string.open_file),
+                                                                 bookMp3Folder != null && bookMp3Folder.isDirectory()
+                                                                 ? bookMp3Folder.getPath() : null)
                                              .setOnSelectListener(new ResultResponse2<String, Dialog>() {
                                                  @Override
                                                  public boolean onResultRecive(String result1, Dialog result2) {
@@ -1246,6 +1293,7 @@ public class DragingDialogs {
 
                                                          TTSEngine.get().mp3Destroy();
                                                          TTSService.playBookPage(controller.getCurentPageFirst1() - 1,
+                                                                                 controller.getPageCount(),
                                                                                  controller.getCurrentBook().getPath(),
                                                                                  "",
                                                                                  controller.getBookWidth(),
@@ -1265,208 +1313,71 @@ public class DragingDialogs {
                 });
                 TxtUtils.underlineTextView(ttsPlayMusicFile);
 
-                ttsSkeakToFile.setOnClickListener(new OnClickListener() {
-                    @Override public void onClick(View v) {
-                        AlertDialog.Builder dialog = new AlertDialog.Builder(controller.getActivity());
-                        dialog.setTitle(R.string.speak_into_file_wav);
+                // Internet radio: a station is played the way an audio file is, by the service
+                ttsPlayStream.setOnClickListener(v -> StreamDialog.show(v.getContext(), entry -> {
+                    TTSEngine.get().mp3Destroy();
+                    StreamPlaylist.playing(entry);
+                    BookCSS.get().mp3BookPath(entry.url);
+                    AppState.get().mp3seek = 0;
+                    tts.udateButtons();
+                    TTSService.playBookPage(controller.getCurentPageFirst1() - 1,
+                                            controller.getPageCount(),
+                                            controller.getCurrentBook().getPath(),
+                                            "",
+                                            controller.getBookWidth(),
+                                            controller.getBookHeight(),
+                                            BookCSS.get().fontSizeSp,
+                                            controller.getTitle());
+                }));
+                TxtUtils.underlineTextView(ttsPlayStream);
 
-                        View inflate = LayoutInflater.from(v.getContext()).inflate(R.layout.dialog_tts_wav,
-                                                                                   null,
-                                                                                   false);
-                        final TextView ttsSpeakPath = inflate.findViewById(R.id.ttsSpeakPath);
-                        final TextView progressText = inflate.findViewById(R.id.progressText);
-                        final MyProgressBar MyProgressBar1 = inflate.findViewById(R.id.MyProgressBarTTS);
-                        final TextView start = inflate.findViewById(R.id.start);
-                        final TextView stop = inflate.findViewById(R.id.stop);
-                        final TextView delete = inflate.findViewById(R.id.delete);
-
-                        // The three stand as ringed buttons, as the rest of the screen's do.
-                        // Each is ringed on its own rather than by the sweep over the dialog:
-                        // that would take the row the path stands in for a value against a
-                        // word and give the path half of it.
-                        TintUtil.asLinkButton(delete);
-                        TintUtil.asLinkButton(start, 0);
-                        TintUtil.asLinkButton(stop, 0);
-                        final CheckBox isConvertToMp3 = inflate.findViewById(R.id.isConvertToMp3);
-                        isConvertToMp3.setChecked(AppState.get().isConvertToMp3);
-                        isConvertToMp3.setOnCheckedChangeListener((buttonView, isChecked) ->
-                                                                          AppState.get().isConvertToMp3 = isChecked);
-
-                        final EditText from = inflate.findViewById(R.id.from);
-                        final EditText to = inflate.findViewById(R.id.to);
-
-                        from.setText("" + 1);
-                        to.setText("" + controller.getPageCount());
-
-                        MyProgressBar1.setVisibility(View.GONE);
-                        progressText.setText("");
-
-                        ttsSpeakPath.setText(Html.fromHtml(
-                                "<u>" + BookCSS.get().ttsSpeakPath + "/<b>" + controller.getCurrentBook().getName() +
-                                "</b></u>", Html.FROM_HTML_MODE_LEGACY));
-                        ttsSpeakPath.setOnClickListener(new OnClickListener() {
-                            @Override public void onClick(View v) {
-
-                                ChooserDialogFragment.chooseFolder((FragmentActivity) controller.getActivity(),
-                                                                   BookCSS.get().ttsSpeakPath)
-                                                     .setOnSelectListener(new ResultResponse2<String, Dialog>() {
-                                                         @Override
-                                                         public boolean onResultRecive(String nPath, Dialog dialog) {
-                                                             BookCSS.get().ttsSpeakPath = nPath;
-                                                             ttsSpeakPath.setText(Html.fromHtml(
-                                                                     "<u>" + BookCSS.get().ttsSpeakPath + "/<b>" +
-                                                                     controller.getCurrentBook().getName() + "</b></u>",
-                                                                     Html.FROM_HTML_MODE_LEGACY));
-                                                             dialog.dismiss();
-                                                             return false;
-                                                         }
-                                                     });
-                            }
-                        });
-
-                        delete.setOnClickListener(v1 -> {
-                            if (TempHolder.isRecordTTS) {
-                                Toast.makeText(controller.getActivity(), R.string.please_wait, Toast.LENGTH_SHORT)
-                                     .show();
-                                return;
-                            }
-
-                            File dirFolder = new File(BookCSS.get().ttsSpeakPath,
-                                                      "TTS_" + controller.getCurrentBook().getName());
-                            boolean res = CacheZipUtils.removeFiles(dirFolder.listFiles(pathname -> pathname.getName()
-                                                                                                            .endsWith(
-                                                                                                                    TTSEngine.WAV) ||
-                                                                                                    pathname.getName()
-                                                                                                            .endsWith(
-                                                                                                                    TTSEngine.MP3)));
-                            if (res) {
-                                Toast.makeText(controller.getActivity(), R.string.success, Toast.LENGTH_LONG).show();
-                            } else {
-                                Toast.makeText(controller.getActivity(), R.string.fail, Toast.LENGTH_LONG).show();
-                            }
-                        });
-
-                        final ResultResponse<String> info = new ResultResponse<String>() {
-                            @Override public boolean onResultRecive(final String result) {
-                                controller.getActivity().runOnUiThread(new Runnable() {
-                                    @Override public void run() {
-                                        progressText.setText(result);
-                                        if (result.equals(controller.getString(R.string.success))) {
-                                            MyProgressBar1.setVisibility(View.GONE);
-                                        }
-                                    }
-                                });
-                                return false;
-                            }
-                        };
-
-                        stop.setOnClickListener(new OnClickListener() {
-                            @Override public void onClick(View v) {
-                                TempHolder.isRecordTTS = false;
-                                MyProgressBar1.setVisibility(View.GONE);
-                            }
-                        });
-
-                        start.setOnClickListener(new OnClickListener() {
-                            @Override public void onClick(View v) {
-
-                                boolean hasErorrs = false;
-                                try {
-                                    TempHolder.isRecordFrom = Integer.parseInt(from.getText().toString());
-                                    if (TempHolder.isRecordFrom <= 0) {
-                                        hasErorrs = true;
-                                    }
-                                } catch (Exception e) {
-                                    hasErorrs = true;
-                                    from.requestFocus();
-                                }
-
-                                try {
-                                    TempHolder.isRecordTo = Integer.parseInt(to.getText().toString());
-
-                                    if (TempHolder.isRecordTo > controller.getPageCount()) {
-                                        hasErorrs = true;
-                                        to.requestFocus();
-                                    }
-
-                                    if (TempHolder.isRecordFrom > TempHolder.isRecordTo) {
-                                        hasErorrs = true;
-                                        from.requestFocus();
-                                    }
-                                } catch (Exception e) {
-                                    hasErorrs = true;
-                                    to.requestFocus();
-                                }
-
-                                if (hasErorrs) {
-                                    Toast.makeText(controller.getActivity(),
-                                                   R.string.incorrect_value,
-                                                   Toast.LENGTH_SHORT).show();
-                                }
-
-                                if (!hasErorrs && !TempHolder.isRecordTTS) {
-                                    TempHolder.isRecordTTS = true;
-                                    MyProgressBar1.setVisibility(View.VISIBLE);
-                                    TTSEngine.get().speakToFile(controller,
-                                                                info,
-                                                                TempHolder.isRecordFrom,
-                                                                TempHolder.isRecordTo);
-                                }
-                            }
-                        });
-
-                        dialog.setView(inflate);
-
-                        dialog.setNegativeButton(R.string.close, new DialogInterface.OnClickListener() {
-                            @Override public void onClick(DialogInterface dialog, int which) {
-                                TempHolder.isRecordTTS = false;
-                            }
-                        });
-                        AlertDialog create = dialog.create();
-                        create.setOnDismissListener(new OnDismissListener() {
-                            @Override public void onDismiss(DialogInterface dialog) {
-                                TempHolder.isRecordTTS = false;
-                            }
-                        });
-
-                        create.show();
-                    }
-                });
+                ttsSkeakToFile.setText(TTSRecordDialog.title(activity));
+                ttsSkeakToFile.setOnClickListener(v -> TTSRecordDialog.show(controller,
+                        () -> TxtUtils.underline(ttsSkeakToFile, TTSRecordDialog.title(activity))));
 
                 TxtUtils.underlineTextView(timerStart);
                 TxtUtils.underlineTextView(timerTime);
                 TxtUtils.underlineTextView(ttsSkeakToFile);
 
-                // The two parts of the sheet, chosen by the row of tabs at its head. Only one
-                // is on show at a time, so the settings that are reached less often are not in
-                // the way of the ones that are.
+                // The two parts of the sheet: the settings in use every day, with a button at
+                // their foot to the rest, and those with a button back. Only one is on show at a
+                // time, so the settings reached less often are not in the way of the others.
                 final View ttsMainSection = view.findViewById(R.id.ttsMainSection);
                 final View ttsAdvancedSection = view.findViewById(R.id.ttsAdvancedSection);
-                final TextView ttsMainTab = view.findViewById(R.id.ttsMainTab);
-                final TextView ttsAdvancedTab = view.findViewById(R.id.ttsAdvancedTab);
 
                 final ResultResponse<Boolean> showSection = new ResultResponse<Boolean>() {
                     @Override public boolean onResultRecive(Boolean advanced) {
                         ttsMainSection.setVisibility(advanced ? View.GONE : View.VISIBLE);
                         ttsAdvancedSection.setVisibility(advanced ? View.VISIBLE : View.GONE);
-                        // The part being read is named in bold, so which of the two is on
-                        // show can be told from the tabs themselves.
-                        ttsMainTab.setTypeface(null, advanced ? Typeface.NORMAL : Typeface.BOLD);
-                        ttsAdvancedTab.setTypeface(null, advanced ? Typeface.BOLD : Typeface.NORMAL);
+                        view.scrollTo(0, 0);
                         return false;
                     }
                 };
                 showSection.onResultRecive(false);
 
-                ttsMainTab.setOnClickListener(v1 -> showSection.onResultRecive(false));
-                ttsAdvancedTab.setOnClickListener(v1 -> showSection.onResultRecive(true));
+                view.findViewById(R.id.ttsAdvancedTab).setOnClickListener(v1 -> showSection.onResultRecive(true));
+                view.findViewById(R.id.ttsBackToMain).setOnClickListener(v1 -> showSection.onResultRecive(false));
 
                 // The links in this dialog are drawn as ringed buttons, as the settings panel
-                // draws its own.
-                // The voice and the names of the sliders under it stand in one column, one width
-                TintUtil.sameWidth(view.findViewById(R.id.ttsSettings), seekBarSpeed.getTitleText(),
+                // draws its own - all but the speed, which stays an underlined word at the head
+                // of its row, as the names of the other sliders are words.
+                seekBarSpeed.getTitleText().setTag(null);
+                // Engine, language and voice are one width, their values one column: no wider,
+                // as the values - a voice's name above all - need the room
+                TintUtil.sameWidth(view.findViewById(R.id.ttsEngineLabel), view.findViewById(R.id.ttsLangLabel),
+                        view.findViewById(R.id.ttsVoiceLabel));
+                // The names of the sliders stand in one column, one width
+                TintUtil.sameWidth(seekBarSpeed.getTitleText(),
                         seekBarPitch.getTitleText(), seekVolume.getTitleText());
                 TintUtil.asLinkButtons(view);
+
+                // Back starts with a chevron pointing back, sized and tinted to its word
+                final TextView ttsBackToMain = view.findViewById(R.id.ttsBackToMain);
+                final Drawable back = ContextCompat.getDrawable(activity, R.drawable.ic_chevron_back).mutate();
+                back.setBounds(0, 0, Dips.dpToPx(16), Dips.dpToPx(16));
+                back.setColorFilter(new PorterDuffColorFilter(ttsBackToMain.getCurrentTextColor(), Mode.SRC_IN));
+                ttsBackToMain.setCompoundDrawablesRelative(back, null, null, null);
+                ttsBackToMain.setCompoundDrawablePadding(Dips.DP_4);
 
 
                 return view;
@@ -1478,6 +1389,15 @@ public class DragingDialogs {
             }
         });
         dialog.show("TTS", false, true);
+    }
+
+    /** The page number typed in a field, or the fallback when there is no number in it. */
+    private static int pageIn(final EditText edit, final int fallback) {
+        try {
+            return Integer.parseInt(edit.getText().toString().trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     public static void dialogSearchText(final FrameLayout anchor, final DocumentController controller, String text) {
@@ -1496,6 +1416,24 @@ public class DragingDialogs {
                 } else {
                     searchEdit.setText(lastSearchText);
                 }
+
+                final EditText searchFirstPage = view.findViewById(R.id.searchFirstPage);
+                final EditText searchLastPage = view.findViewById(R.id.searchLastPage);
+                searchFirstPage.setText("1");
+                searchLastPage.setText("" + controller.getPageCount());
+
+                final View searchRange = view.findViewById(R.id.searchRange);
+                searchRange.setVisibility(AppState.get().isSearchPageRange ? View.VISIBLE : View.GONE);
+
+                setTitlePopupIcon(R.drawable.glyphicons_498_more_vertical);
+                titlePopupMenu = new MyPopupMenu(controller.getActivity(), null);
+                titlePopupMenu.getMenu()
+                              .addCheckbox(controller.getString(R.string.page_range),
+                                           AppState.get().isSearchPageRange,
+                                           (buttonView, isChecked) -> {
+                                               AppState.get().isSearchPageRange = isChecked;
+                                               searchRange.setVisibility(isChecked ? View.VISIBLE : View.GONE);
+                                           });
 
                 final MyProgressBar MyProgressBar = view.findViewById(R.id.progressBarSearch);
                 final TextView searchingMsg = view.findViewById(R.id.searching);
@@ -1530,6 +1468,8 @@ public class DragingDialogs {
                         if (!isRun) {
                             lastSearchText = "";
                             searchEdit.setText("");
+                            searchFirstPage.setText("1");
+                            searchLastPage.setText("" + controller.getPageCount());
                             controller.clearSelectedText();
                             searchingMsg.setVisibility(View.GONE);
                             adapter.getItems().clear();
@@ -1541,11 +1481,14 @@ public class DragingDialogs {
                 final View onSearch = view.findViewById(R.id.onSearch);
                 tintRingedMark(onSearch);
 
-                EditTextHelper.enableKeyboardSearch(searchEdit, new Runnable() {
+                final Runnable search = new Runnable() {
                     @Override public void run() {
                         onSearch.performClick();
                     }
-                });
+                };
+                EditTextHelper.enableKeyboardSearch(searchEdit, search);
+                EditTextHelper.enableKeyboardSearch(searchFirstPage, search);
+                EditTextHelper.enableKeyboardSearch(searchLastPage, search);
 
                 final String searchingString = anchor.getContext().getString(R.string.searching_please_wait_);
                 final int count = controller.getPageCount();
@@ -1599,31 +1542,10 @@ public class DragingDialogs {
                                            Toast.LENGTH_SHORT).show();
                             return;
                         }
-                        if (!(searchString.contains("[") && searchString.contains(":"))) {
-                            searchString = searchString + "[1:" + controller.getPageCount() + "]";
-                            searchEdit.setText(searchString);
-                        }
-
-                        Pattern pattern = Pattern.compile("(.*?)\\[(\\d+):(\\d+)\\]");
-                        Matcher matcher = pattern.matcher(searchString);
-                        int firstPage = 1;
-                        int lastPage = controller.getPageCount();
-                        try {
-                            if (matcher.find()) {
-                                searchString = matcher.group(1);
-                                firstPage = Integer.parseInt(matcher.group(2));
-                                lastPage = Integer.parseInt(matcher.group(3));
-                            } else {
-                                Toast.makeText(controller.getActivity(),
-                                               R.string.msg_unexpected_error,
-                                               Toast.LENGTH_SHORT).show();
-                                return;
-                            }
-                        } catch (Exception ignored) {
-                            Toast.makeText(controller.getActivity(), R.string.msg_unexpected_error, Toast.LENGTH_SHORT)
-                                 .show();
-                            return;
-                        }
+                        final boolean inRange = AppState.get().isSearchPageRange;
+                        int firstPage = inRange ? pageIn(searchFirstPage, 1) : 1;
+                        int lastPage = inRange ? pageIn(searchLastPage, controller.getPageCount())
+                                               : controller.getPageCount();
                         if (firstPage > lastPage || firstPage < 1) {
                             firstPage = 1;
                         }
@@ -1631,7 +1553,8 @@ public class DragingDialogs {
                             lastPage = controller.getPageCount();
                         }
 
-                        searchEdit.setText(searchString + "[" + firstPage + ":" + lastPage + "]");
+                        searchFirstPage.setText("" + firstPage);
+                        searchLastPage.setText("" + lastPage);
 
                         LOG.d("Searching", searchString, firstPage, lastPage);
 
@@ -1741,6 +1664,32 @@ public class DragingDialogs {
                                         final DocumentController controller,
                                         boolean withAnnotation1,
                                         final Runnable reloadUI) {
+        dialogSelectText(anchor, controller, withAnnotation1, reloadUI, null);
+    }
+
+    /** The same dialog for a mark already in the book: its buttons change that mark. */
+    public static void dialogEditMark(final FrameLayout anchor,
+                                      final DocumentController controller,
+                                      final Runnable reloadUI,
+                                      final MessageEditMark edit) {
+        AppState.get().selectedText = edit.mark.text;
+        dialogSelectText(anchor, controller, true, reloadUI, edit);
+    }
+
+    private static void changeMark(final MessageEditMark edit, final String color, final AnnotationType type) {
+        edit.mark.color = color;
+        edit.mark.setType(type);
+        // Stored under the time it was made, in the file it came from, so this replaces it
+        AnnotationsData.get().add(edit.mark);
+        AnnotationsFinder.invalidate();
+        edit.changed.run();
+    }
+
+    private static void dialogSelectText(final FrameLayout anchor,
+                                         final DocumentController controller,
+                                         boolean withAnnotation1,
+                                         final Runnable reloadUI,
+                                         final MessageEditMark edit) {
         final boolean withAnnotation = AppsConfig.isPDF_DRAW_ENABLE() && withAnnotation1;
         new DragingPopup(R.string.text, anchor, 300, 400) {
             @Override public View getContentView(LayoutInflater inflater) {
@@ -1753,6 +1702,8 @@ public class DragingDialogs {
                 final ImageView strike = view.findViewById(R.id.onStrike);
                 final ImageView selection = view.findViewById(R.id.onSelection);
                 final ImageView onAddCustom = view.findViewById(R.id.onAddCustom);
+                // Ringed, so the plus reads as a button; the dialog draws the ring in the plus's colour
+                TintUtil.setColorSwatchOutline(onAddCustom, TintUtil.color);
 
                 final LinearLayout customsLayout = view.findViewById(R.id.customsLayout);
 
@@ -1765,6 +1716,7 @@ public class DragingDialogs {
                                 continue;
                             }
                             final ImageView image = new ImageView(controller.getActivity());
+                            image.setTag(line);
                             if (line.startsWith("H")) {
                                 image.setImageResource(R.drawable.glyphicons_695_text_background);
                             } else if (line.startsWith("U")) {
@@ -1863,15 +1815,38 @@ public class DragingDialogs {
                 strike.setColorFilter(Color.parseColor(AppState.get().annotationTextColor));
                 selection.setColorFilter(Color.parseColor(AppState.get().annotationTextColor));
 
+                // The colour in use carries a tick, as the pen's does in the drawing panel
+                final Runnable markColorInUse = () -> {
+                    for (int i = 0; i < linearLayoutColor.getChildCount(); i++) {
+                        final View child = linearLayoutColor.getChildAt(i);
+                        final ImageView swatch = child.findViewById(R.id.itColor);
+                        if (swatch == null || !(child.getTag() instanceof String)) {
+                            continue;
+                        }
+                        final String name = (String) child.getTag();
+                        if (name.equalsIgnoreCase(AppState.get().annotationTextColor)) {
+                            swatch.setImageResource(R.drawable.glyphicons_239_check);
+                            swatch.setColorFilter(MagicHelper.isColorDark(Color.parseColor(name)) ? Color.WHITE : Color.BLACK);
+                        } else {
+                            swatch.setImageDrawable(null);
+                        }
+                    }
+                };
+
                 for (final String colorName : colors) {
                     final View inflate =
                             LayoutInflater.from(linearLayoutColor.getContext()).inflate(R.layout.item_color,
                                                                                         linearLayoutColor,
                                                                                         false);
                     inflate.setBackgroundResource(R.drawable.bg_border_2_lines);
-                    final View img = inflate.findViewById(R.id.itColor);
+                    final ImageView img = inflate.findViewById(R.id.itColor);
                     final int colorId = Color.parseColor(colorName);
-                    img.setBackgroundColor(colorId);
+                    // The same small round the colour swatches in the other dialogs are, with no
+                    // frame: kept out of the pass that rings every shape in the dialog in the
+                    // link colour as the dialog opens
+                    TintUtil.setColorSwatch(img, colorId);
+                    ((GradientDrawable) img.getBackground()).setStroke(0, Color.TRANSPARENT);
+                    img.setTag("no_tint");
                     inflate.setTag(colorName);
 
                     linearLayoutColor.addView(inflate);
@@ -1884,9 +1859,11 @@ public class DragingDialogs {
                             underLine.setColorFilter(Color.parseColor(colorName));
                             strike.setColorFilter(Color.parseColor(colorName));
                             selection.setColorFilter(Color.parseColor(colorName));
+                            markColorInUse.run();
                         }
                     });
                 }
+                markColorInUse.run();
 
                 final EditText editText = view.findViewById(R.id.editText);
                 final String selectedText = AppState.get().selectedText;
@@ -1913,7 +1890,7 @@ public class DragingDialogs {
                             return false;
                         });
                     }
-                    popupMenu.show();
+                    showPopup(popupMenu);
                 });
 
                 view.findViewById(R.id.onGoogle).setOnClickListener(v -> {
@@ -1933,7 +1910,7 @@ public class DragingDialogs {
                             return false;
                         });
                     }
-                    popupMenu.show();
+                    showPopup(popupMenu);
                 });
 
                 view.findViewById(R.id.onAddToBookmark).setOnClickListener(new OnClickListener() {
@@ -1976,28 +1953,17 @@ public class DragingDialogs {
                         TTSEngine.get().stop();
                         AppSP.get().lastBookParagraph = 0;
                         if (TTSService.isTTSGranted(controller.getActivity())) {
-                            if (!TTSService.isServiceRunning(TTSService.class, controller.getActivity())) {
-                                Intent intent = new Intent(LibreraApp.context, TTSService.class);
-                                intent.setAction("TTSService.ACTION_INIT");
-
-                                PendingIntent play = PendingIntent.getService(LibreraApp.context,
-                                                                              0,
-                                                                              intent,
-                                                                              PendingIntent.FLAG_IMMUTABLE);
-                                try {
-                                    play.send();
-                                } catch (Exception e) {
-                                    LOG.e(e);
-                                }
-                            } else {
-                                TTSService.playBookPage(controller.getCurentPageFirst1() - 1,
-                                                        controller.getCurrentBook().getPath(),
-                                                        editText.getText().toString().trim(),
-                                                        controller.getBookWidth(),
-                                                        controller.getBookHeight(),
-                                                        BookCSS.get().fontSizeSp,
-                                                        controller.getTitle());
-                            }
+                            final String anchor = editText.getText().toString().trim();
+                            final int[] place = controller.getSelectionPlace(anchor);
+                            TTSService.playBookPage(place != null ? place[0] : controller.getCurentPageFirst1() - 1,
+                                                    controller.getPageCount(),
+                                                    controller.getCurrentBook().getPath(),
+                                                    anchor,
+                                                    place != null ? place[1] : 0,
+                                                    controller.getBookWidth(),
+                                                    controller.getBookHeight(),
+                                                    BookCSS.get().fontSizeSp,
+                                                    controller.getTitle());
                         }
                     }
                 });
@@ -2335,7 +2301,65 @@ public class DragingDialogs {
                 final String bookPath = controller.getCurrentBook().getPath();
                 final boolean textWithoutFoliate = ExtUtils.isTextFomat(bookPath)
                         && !(controller.getCodecDocument() instanceof FoliateDocument);
-                if (!withAnnotation || ExtUtils.isNoTextLayerForamt(bookPath) || textWithoutFoliate) {
+                if (edit != null) {
+                    final int markColor = Color.parseColor(edit.mark.color);
+                    underLine.setColorFilter(markColor);
+                    strike.setColorFilter(markColor);
+                    selection.setColorFilter(markColor);
+                    final AnnotationType[] styles = {AnnotationType.UNDERLINE, AnnotationType.STRIKEOUT,
+                            AnnotationType.HIGHLIGHT};
+                    final View[] buttons = {underLine, strike, selection};
+                    for (int i = 0; i < buttons.length; i++) {
+                        final AnnotationType style = styles[i];
+                        buttons[i].setOnClickListener(v -> {
+                            changeMark(edit, edit.mark.color, style);
+                            closeDialog();
+                        });
+                    }
+                    // A colour keeps the mark's style and the dialog open, to try another one
+                    for (int i = 0; i < linearLayoutColor.getChildCount(); i++) {
+                        final View tile = linearLayoutColor.getChildAt(i);
+                        final String color = (String) tile.getTag();
+                        tile.setOnClickListener(v -> {
+                            AppState.get().annotationTextColor = color;
+                            underLine.setColorFilter(Color.parseColor(color));
+                            strike.setColorFilter(Color.parseColor(color));
+                            selection.setColorFilter(Color.parseColor(color));
+                            changeMark(edit, color, edit.mark.getType());
+                        });
+                    }
+                    for (int i = 0; i < customsLayout.getChildCount(); i++) {
+                        final View custom = customsLayout.getChildAt(i);
+                        final String line = (String) custom.getTag();
+                        custom.setOnClickListener(v -> {
+                            changeMark(edit, line.substring(1), line.startsWith("H") ? AnnotationType.HIGHLIGHT
+                                    : line.startsWith("U") ? AnnotationType.UNDERLINE : AnnotationType.STRIKEOUT);
+                            closeDialog();
+                        });
+                    }
+                    final View onRemoveMark = view.findViewById(R.id.onRemoveMark);
+                    onRemoveMark.setVisibility(View.VISIBLE);
+                    onRemoveMark.setOnClickListener(v -> {
+                        controller.removeAnnotation(edit.mark);
+                        edit.removed.run();
+                        closeDialog();
+                    });
+                } else if (withAnnotation && !ExtUtils.isNoTextLayerForamt(bookPath) && textWithoutFoliate
+                        && FoliateContext.isWebViewSupported()) {
+                    // Still on offer, as it is one setting away: every button says which one
+                    final OnClickListener needsFoliate = v ->
+                            Toast.makeText(v.getContext(), R.string.msg_mark_needs_foliate, Toast.LENGTH_LONG).show();
+                    underLine.setOnClickListener(needsFoliate);
+                    strike.setOnClickListener(needsFoliate);
+                    selection.setOnClickListener(needsFoliate);
+                    onAddCustom.setOnClickListener(needsFoliate);
+                    for (LinearLayout line : Arrays.asList(linearLayoutColor, customsLayout)) {
+                        for (int i = 0; i < line.getChildCount(); i++) {
+                            line.getChildAt(i).setOnClickListener(needsFoliate);
+                            line.getChildAt(i).setOnLongClickListener(null);
+                        }
+                    }
+                } else if (!withAnnotation || ExtUtils.isNoTextLayerForamt(bookPath) || textWithoutFoliate) {
                     linearLayoutColor.setVisibility(View.GONE);
                     view.findViewById(R.id.onUnderline).setVisibility(View.GONE);
                     view.findViewById(R.id.onStrike).setVisibility(View.GONE);
@@ -2603,155 +2627,60 @@ public class DragingDialogs {
                                         final DocumentController controller,
                                         final DrawView drawView,
                                         final boolean force,
-                                        Runnable onClose) {
+                                        final Runnable onClose) {
         if (controller == null) {
             return;
         }
-        drawView.setOnFinishDraw(new Runnable() {
-            @Override public void run() {
-                String annotationDrawColor = AppState.get().annotationDrawColor;
-                if (TxtUtils.isEmpty(annotationDrawColor)) {
-                    annotationDrawColor = AppState.COLORS.get(0);
-                }
-
-                controller.saveChanges(drawView.getPoints(), Color.parseColor(annotationDrawColor));
-                drawView.clear();
-                controller.saveAnnotationsToFile();
-                controller.handler.postDelayed(onClose, 500);
+        // The pen button a second time puts the pen down, wherever the panel stands
+        if (!force && (DrawPanel.isDocked(controller)
+                || EDIT_COLORS_PANEL.equals(anchor.getTag()) && anchor.getVisibility() == View.VISIBLE)) {
+            DrawPanel.hideDock(controller);
+            if (EDIT_COLORS_PANEL.equals(anchor.getTag())) {
+                anchor.setVisibility(View.GONE);
             }
-        });
+            DrawPanel.stopPen(controller, drawView, onClose);
+            return;
+        }
+        // Opened by its button, the panel has no tool picked: the page is not drawn on until
+        // one is. Shown again in passing - put in a window, or back after a drawing - it keeps it.
+        if (!force) {
+            AppState.get().editShape = DrawPanel.NO_TOOL;
+            AppState.get().isEditShapeLocked = false;
+        }
+        DrawPanel.startPen();
 
-        new DragingPopup(R.string.annotations_draw, anchor, 250, 150) {
+        final Runnable unpin = () -> {
+            AppState.get().isDrawPanelPinned = false;
+            dialogEditColors(anchor, controller, drawView, true, onClose);
+        };
+        if (AppState.get().isDrawPanelPinned) {
+            DrawPanel.showDocked(controller, drawView, onClose, unpin);
+            return;
+        }
+
+        // Pinning closes the window without putting the pen down
+        final boolean[] pinning = {false};
+        new DragingPopup(R.string.annotations_draw, anchor, 290, 150) {
+            @Override public void beforeCreate() {
+                titlePopupIcon = R.drawable.glyphicons_415_push_pin;
+                titleIconDescription = R.string.draw_pin;
+                titleIconRunnable = () -> {
+                    pinning[0] = true;
+                    AppState.get().isDrawPanelPinned = true;
+                    closeDialog();
+                    DrawPanel.showDocked(controller, drawView, onClose, unpin);
+                };
+            }
+
             @Override public void closeDialog() {
                 super.closeDialog();
-                AppState.get().editWith = AppState.EDIT_NONE;
-                AppState.get().annotationDrawColor = "";
-                drawView.setVisibility(View.GONE);
-                drawView.clear();
-                controller.handler.postDelayed(onClose, 500);
+                if (!pinning[0]) {
+                    DrawPanel.stopPen(controller, drawView, onClose);
+                }
             }
 
             @Override public View getContentView(final LayoutInflater inflater) {
-                View a = inflater.inflate(R.layout.edit_panel, null, false);
-                final GridView grid = a.findViewById(R.id.gridColors);
-
-                if (AppState.get().editWith == AppState.EDIT_DELETE) {
-                    AppState.get().annotationDrawColor = AppState.COLORS.get(0);
-                }
-
-                final BaseItemAdapter<String> adapter = new BaseItemAdapter<String>(AppState.COLORS) {
-                    @Override public View getView(int pos, View arg1, ViewGroup arg2, String color) {
-                        View view = null;
-                        if (pos == 0) {
-                            view = inflater.inflate(R.layout.item_color_cut, arg2, false);
-                        } else if (pos == 1) {
-                            view = inflater.inflate(R.layout.item_color_spinner, arg2, false);
-                            final Spinner spinner = view.findViewById(R.id.spinner1);
-                            final List<Float> values = Arrays.asList(0.5f,
-                                                                     0.75f,
-                                                                     1f,
-                                                                     2f,
-                                                                     3f,
-                                                                     4f,
-                                                                     5f,
-                                                                     6f,
-                                                                     7f,
-                                                                     8f,
-                                                                     9f,
-                                                                     10f);
-                            spinner.setAdapter(new BaseItemLayoutAdapter<Float>(anchor.getContext(),
-                                                                                android.R.layout.simple_spinner_dropdown_item,
-                                                                                values) {
-                                @Override public void populateView(View inflate, int arg1, Float value) {
-                                    TextView text = Views.text(inflate, android.R.id.text1, "" + value + "");
-                                }
-                            });
-                            spinner.setOnItemSelectedListener(new OnItemSelectedListener() {
-                                @Override
-                                public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                                    spinner.setSelection(position);
-                                    AppState.get().editLineWidth = values.get(position);
-                                    int acolor = IMG.alphaColor(AppState.get().editAlphaColor,
-                                                                AppState.get().annotationDrawColor);
-                                    drawView.setColor(acolor, AppState.get().editLineWidth);
-
-                                    try {
-                                        TextView textView = (TextView) spinner.getChildAt(0);
-                                        textView.setTextAppearance(R.style.textLinkStyle);
-                                    } catch (Exception e) {
-                                    }
-                                }
-
-                                @Override public void onNothingSelected(AdapterView<?> parent) {
-
-                                }
-                            });
-                            spinner.setSelection(values.indexOf(AppState.get().editLineWidth));
-                        } else if (pos == 2121) {
-                            view = inflater.inflate(R.layout.item_color_spinner, arg2, false);
-                            final Spinner spinner = view.findViewById(R.id.spinner1);
-                            final List<Integer> values = Arrays.asList(100, 90, 80, 70, 60, 50, 40, 30, 20, 10);
-                            spinner.setAdapter(new BaseItemLayoutAdapter<Integer>(anchor.getContext(),
-                                                                                  android.R.layout.simple_spinner_dropdown_item,
-                                                                                  values) {
-                                @Override public void populateView(View inflate, int arg1, Integer value) {
-                                    TextView text = Views.text(inflate, android.R.id.text1, "" + value + "%");
-                                }
-                            });
-                            spinner.setOnItemSelectedListener(new OnItemSelectedListener() {
-                                @Override
-                                public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                                    spinner.setSelection(position);
-                                    AppState.get().editAlphaColor = values.get(position);
-                                    int acolor = IMG.alphaColor(AppState.get().editAlphaColor,
-                                                                AppState.get().annotationDrawColor);
-                                    drawView.setColor(acolor, AppState.get().editLineWidth);
-                                    // ((TextView)
-                                    // spinner.getChildAt(0)).setTextColor(anchor.getResources().getColor(R.color.grey_800));
-                                }
-
-                                @Override public void onNothingSelected(AdapterView<?> parent) {
-
-                                }
-                            });
-                            spinner.setSelection(values.indexOf(AppState.get().editAlphaColor));
-                        } else {
-                            view = inflater.inflate(R.layout.item_color, arg2, false);
-                            int acolor = IMG.alphaColor(AppState.get().editAlphaColor, color);
-                            view.findViewById(R.id.itColor).setBackgroundColor(acolor);
-                        }
-                        view.setTag(color);
-                        if (color.equals(AppState.get().annotationDrawColor)) {
-                            view.setBackgroundResource(R.drawable.bg_border_1_lines);
-                        } else {
-                            view.setBackgroundColor(Color.TRANSPARENT);
-                        }
-                        return view;
-                    }
-                };
-                grid.setAdapter(adapter);
-                grid.setOnItemClickListener(new OnItemClickListener() {
-                    @Override public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
-                        AppState.get().editWith = AppState.EDIT_PEN;
-                        if (view.getTag().equals(AppState.get().annotationDrawColor)) {
-                            AppState.get().annotationDrawColor = "";
-                            drawView.setVisibility(View.GONE);
-                        } else {
-                            AppState.get().annotationDrawColor = (String) view.getTag();
-                            int acolor = IMG.alphaColor(AppState.get().editAlphaColor,
-                                                        AppState.get().annotationDrawColor);
-                            drawView.setColor(acolor, AppState.get().editLineWidth);
-                            drawView.setVisibility(View.VISIBLE);
-                            if (position == 0) {
-                                drawView.setVisibility(View.GONE);
-                                AppState.get().editWith = AppState.EDIT_DELETE;
-                            }
-                        }
-                        adapter.notifyDataSetChanged();
-                    }
-                });
-
-                return a;
+                return DrawPanel.create(inflater, controller, drawView, onClose);
             }
         }.show(EDIT_COLORS_PANEL, force);
     }
@@ -2867,6 +2796,27 @@ public class DragingDialogs {
         TTSEngine.fastTTSBookmakr(controller);
     }
 
+    /** The largest size up to full that puts the button's words on its one line uncut. */
+    private static void fitTextToWidth(final TextView button, final float fullSize) {
+        final int width = button.getWidth() - button.getTotalPaddingLeft() - button.getTotalPaddingRight();
+        if (width <= 0) {
+            return;
+        }
+        // These buttons are all in capitals, and capitals are wider
+        final String text = button.getText().toString().toUpperCase(java.util.Locale.getDefault());
+        final android.text.TextPaint paint = new android.text.TextPaint(button.getPaint());
+        final float min = Dips.spToPx(9);
+        float size = fullSize;
+        paint.setTextSize(size);
+        while (size > min && paint.measureText(text) > width) {
+            size -= 1;
+            paint.setTextSize(size);
+        }
+        if (Math.abs(button.getTextSize() - size) > 0.5f) {
+            button.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size);
+        }
+    }
+
     public static void dialogShowBookmarks(final FrameLayout anchor,
                                            final DocumentController controller,
                                            final Runnable onRefeshUI) {
@@ -2896,6 +2846,10 @@ public class DragingDialogs {
                 if (appBookmark instanceof BookmarksAdapter.Header) {
                     return;
                 }
+                if (bookmarksAdapter.isSelecting()) {
+                    bookmarksAdapter.toggle(appBookmark);
+                    return;
+                }
                 if (appBookmark.isF) {
                     controller.floatingBookmark = appBookmark;
                 } else {
@@ -2903,12 +2857,9 @@ public class DragingDialogs {
                 }
 
                 LOG.d("onItem", appBookmark);
+                EpubEngineMenu.hintForMark(view.getContext(), appBookmark);
 
-                int page = controller.getBookmarkPage(appBookmark);
-
-                controller.onGoToPage(page);
-
-                onRefeshUI.run();
+                controller.goToBookmark(appBookmark, onRefeshUI);
             }
         };
 
@@ -2919,17 +2870,16 @@ public class DragingDialogs {
                                            final int position,
                                            final long id) {
                 final AppBookmark item = objects.get(position);
-                // A section title is not a bookmark, and a mark's text belongs to the book - it
-                // is removed with the cross, not renamed here
-                if (item instanceof BookmarksAdapter.Header || item instanceof BookmarksAdapter.Mark) {
+                if (item instanceof BookmarksAdapter.Header) {
                     return true;
                 }
-                ListBoxHelper.showEditDeleteDialog(item,
-                                                   controller,
-                                                   bookmarksAdapter,
-                                                   objects,
-                                                   allData,
-                                                   onRefeshUI);
+                // The same for a bookmark and a mark: start picking rows - to edit one, to
+                // remove with its cross, or to share several at once
+                if (bookmarksAdapter.isSelecting()) {
+                    bookmarksAdapter.toggle(item);
+                } else {
+                    bookmarksAdapter.startSelecting(item);
+                }
                 return true;
             }
         };
@@ -2992,7 +2942,6 @@ public class DragingDialogs {
                 if (quickBookmark instanceof TextView) {
                     TintUtil.asLinkButton((TextView) quickBookmark);
                 }
-                addBookmark.setOnClickListener(onAddBookmark);
 
                 final View.OnClickListener onQuickBookmark = new View.OnClickListener() {
                     @Override public void onClick(final View v) {
@@ -3002,7 +2951,74 @@ public class DragingDialogs {
                     }
                 };
 
-                a.findViewById(R.id.addPageBookmarkQuick).setOnClickListener(onQuickBookmark);
+                final TextView editSelected = a.findViewById(R.id.editBookmarkSelected);
+                TintUtil.asLinkButton(editSelected);
+                // Three to a row while picking, and "Share (12)" in a long language: the words get
+                // smaller to fit their third of the row rather than being cut off, and back to full
+                // size when the row has two again. Sized here: the platform's auto-size kept the
+                // small size once the button grew.
+                for (View button : new View[]{editSelected, addBookmark, quickBookmark}) {
+                    if (button instanceof TextView) {
+                        final TextView textButton = (TextView) button;
+                        final float fullSize = textButton.getTextSize();
+                        final Runnable fit = () -> fitTextToWidth(textButton, fullSize);
+                        textButton.addOnLayoutChangeListener((v, l, t, r, bottom, ol, ot, or, ob) -> {
+                            if (r - l != or - ol) {
+                                v.post(fit);
+                            }
+                        });
+                        textButton.addTextChangedListener(new SmallTextWatcher() {
+                            @Override public void onTextChanged(String text) {
+                                textButton.post(fit);
+                            }
+                        });
+                    }
+                }
+
+                // While rows are picked the two buttons share them or stop picking, and a third
+                // edits the one picked row; otherwise they add bookmarks, as they always did
+                final Runnable onSelectionChanged = () -> {
+                    final boolean selecting = bookmarksAdapter.isSelecting();
+                    final int count = bookmarksAdapter.getSelected().size();
+                    editSelected.setVisibility(selecting ? View.VISIBLE : View.GONE);
+                    editSelected.setEnabled(count == 1);
+                    editSelected.setAlpha(count == 1 ? 1f : 0.4f);
+                    addBookmark.setEnabled(!selecting || count > 0);
+                    addBookmark.setAlpha(!selecting || count > 0 ? 1f : 0.4f);
+                    if (addBookmark instanceof TextView) {
+                        ((TextView) addBookmark).setText(selecting
+                                                         ? controller.getString(R.string.share) + " (" + count + ")"
+                                                         : controller.getString(R.string.add));
+                    }
+                    if (quickBookmark instanceof TextView) {
+                        ((TextView) quickBookmark).setText(selecting ? R.string.cancel : R.string.fast_bookmark);
+                    }
+                };
+                bookmarksAdapter.setOnSelectionChanged(onSelectionChanged);
+
+                addBookmark.setOnClickListener(v -> {
+                    if (!bookmarksAdapter.isSelecting()) {
+                        onAddBookmark.onClick(v);
+                        return;
+                    }
+                    final String title = TxtUtils.isNotEmpty(controller.getTitle())
+                                         ? controller.getTitle()
+                                         : controller.getCurrentBook().getName();
+                    final Intent intent = new Intent(Intent.ACTION_SEND);
+                    intent.setType("text/plain");
+                    intent.putExtra(Intent.EXTRA_TEXT, bookmarksAdapter.selectedAsText(title));
+                    controller.getActivity()
+                              .startActivity(Intent.createChooser(intent, controller.getString(R.string.share)));
+                    bookmarksAdapter.startSelecting(null);
+                });
+
+                a.findViewById(R.id.addPageBookmarkQuick).setOnClickListener(v -> {
+                    if (bookmarksAdapter.isSelecting()) {
+                        bookmarksAdapter.startSelecting(null);
+                    } else {
+                        onQuickBookmark.onClick(v);
+                    }
+                });
 
                 objects.clear();
                 allData.clear();
@@ -3053,6 +3069,28 @@ public class DragingDialogs {
                     }
                 };
                 rebuild.run();
+
+                editSelected.setOnClickListener(v -> {
+                    final List<AppBookmark> picked = bookmarksAdapter.getSelected();
+                    if (picked.size() != 1) {
+                        return;
+                    }
+                    final AppBookmark item = picked.get(0);
+                    bookmarksAdapter.startSelecting(null);
+                    if (item instanceof BookmarksAdapter.Mark) {
+                        // The dialog a tap on the mark in the book opens: colour, kind, remove
+                        final AppAnnotation mark = ((BookmarksAdapter.Mark) item).mark;
+                        dialogEditMark(anchor, controller, onRefeshUI, new MessageEditMark(mark, () -> {
+                            controller.markChanged(mark);
+                            bookmarksAdapter.notifyDataSetChanged();
+                        }, () -> {
+                            marksByBook.remove(item);
+                            rebuild.run();
+                        }));
+                    } else {
+                        ListBoxHelper.showEditDeleteDialog(item, controller, bookmarksAdapter, objects, allData, onRefeshUI);
+                    }
+                });
 
                 setTitlePopupIcon(R.drawable.glyphicons_498_more_vertical);
                 titlePopupMenu = new MyPopupMenu(controller.getActivity(), null);
@@ -3183,6 +3221,7 @@ public class DragingDialogs {
                                                     BookCSS.get().mp3BookPath(aPath.getPath());
                                                     AppState.get().mp3seek = 0;
                                                     TTSService.playBookPage(controller.getCurentPageFirst1() - 1,
+                                                                            controller.getPageCount(),
                                                                             controller.getCurrentBook().getPath(),
                                                                             "",
                                                                             controller.getBookWidth(),
@@ -3397,15 +3436,10 @@ public class DragingDialogs {
             @Override public View getContentView(LayoutInflater inflater) {
                 View inflate = inflater.inflate(R.layout.dialog_flipping_pages, null, false);
 
-                CheckBox isScrollAnimation = inflate.findViewById(R.id.isScrollAnimation);
-                isScrollAnimation.setVisibility(
+                final TextView pageEffect = inflate.findViewById(R.id.pageEffect);
+                ((ViewGroup) pageEffect.getParent()).setVisibility(
                         AppSP.get().readingMode == AppState.READING_MODE_BOOK ? View.VISIBLE : View.GONE);
-                isScrollAnimation.setChecked(AppState.get().isScrollAnimation);
-                isScrollAnimation.setOnCheckedChangeListener(new OnCheckedChangeListener() {
-                    @Override public void onCheckedChanged(final CompoundButton buttonView, final boolean isChecked) {
-                        AppState.get().isScrollAnimation = isChecked;
-                    }
-                });
+                PageEffect.bind(pageEffect, null);
 
                 CheckBox isLoopAutoplay = inflate.findViewById(R.id.isLoopAutoplay);
                 isLoopAutoplay.setChecked(AppState.get().isLoopAutoplay);
@@ -3547,58 +3581,6 @@ public class DragingDialogs {
                         }
                     }
                 });
-
-                final EditText musicText = inflate.findViewById(R.id.musicText);
-                musicText.setText(AppState.get().musicText);
-                ((View) musicText.getParent()).setVisibility(
-                        AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN ? View.VISIBLE : View.GONE);
-                inflate.findViewById(R.id.musicTextOk).setOnClickListener(new OnClickListener() {
-                    @Override public void onClick(View v) {
-                        AppState.get().musicText = musicText.getText().toString();
-                        if (onRefresh != null) {
-                            onRefresh.run();
-                        }
-                    }
-                });
-                ///
-
-                CheckBox isShowRectangularTapZones = inflate.findViewById(R.id.isShowRectangularTapZones);
-                isShowRectangularTapZones.setVisibility(
-                        AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN ? View.VISIBLE : View.GONE);
-                isShowRectangularTapZones.setChecked(AppState.get().isShowRectangularTapZones);
-                isShowRectangularTapZones.setOnCheckedChangeListener((buttonView, isChecked) -> {
-                    AppState.get().isShowRectangularTapZones = isChecked;
-                    if (onRefresh != null) {
-                        onRefresh.run();
-                    }
-                });
-
-                CheckBox isShowLineDividing = inflate.findViewById(R.id.isShowLineDividing);
-                isShowLineDividing.setVisibility(
-                        AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN ? View.VISIBLE : View.GONE);
-                isShowLineDividing.setChecked(AppState.get().isShowLineDividing);
-                isShowLineDividing.setOnCheckedChangeListener((buttonView, isChecked) -> {
-                    AppState.get().isShowLineDividing = isChecked;
-                    if (onRefresh != null) {
-                        controller.updateRendering();
-                        //onRefresh.run();
-                    }
-                });
-
-                CheckBox isShowLastPageRed = inflate.findViewById(R.id.isShowLastPageRed);
-                isShowLastPageRed.setVisibility(
-                        AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN ? View.VISIBLE : View.GONE);
-                isShowLastPageRed.setChecked(AppState.get().isShowLastPageRed);
-                isShowLastPageRed.setOnCheckedChangeListener((buttonView, isChecked) -> {
-                    AppState.get().isShowLastPageRed = isChecked;
-                    if (onRefresh != null) {
-                        controller.updateRendering();
-                        //onRefresh.run();
-
-                    }
-                });
-
-                ///
 
                 CheckBox isRewindEnable = inflate.findViewById(R.id.isRewindEnable);
                 isRewindEnable.setChecked(AppState.get().isRewindEnable);
@@ -3853,14 +3835,16 @@ public class DragingDialogs {
 
                 statusBarTextSize.init(5,
                                        30,
-                                       controller.isBookMode() ?
-                                       AppState.get().statusBarTextSizeEasy :
+                                       controller.isBookMode() ? AppState.get().statusBarTextSizeEasy :
+                                       controller.isMusicianMode() ? AppState.get().statusBarTextSizeMusician :
                                        AppState.get().statusBarTextSizeAdv);
                 statusBarTextSize.setOnSeekChanged(new IntegerResponse() {
                     @Override public boolean onResultRecive(int result) {
                         isShowToolBar.setChecked(true);
                         if (controller.isBookMode()) {
                             AppState.get().statusBarTextSizeEasy = result;
+                        } else if (controller.isMusicianMode()) {
+                            AppState.get().statusBarTextSizeMusician = result;
                         } else {
                             AppState.get().statusBarTextSizeAdv = result;
                         }
@@ -3880,6 +3864,21 @@ public class DragingDialogs {
                         isShowReadingProgress.setChecked(true);
                         AppState.get().progressLineHeight = result;
                         AppState.get().isEditMode = false;
+                        if (onRefresh != null) {
+                            onRefresh.run();
+                        }
+                        return false;
+                    }
+                });
+
+                // How much of the page shows through the panels, in every mode, in percent;
+                // kept short of all of it, so the panels still read over the page
+                final CustomSeek panelsTransparency = inflate.findViewById(R.id.panelsTransparency);
+                panelsTransparency.setTitleTextWidth(Dips.dpToPx(100));
+                panelsTransparency.init(0, 80, Math.round((255 - AppState.get().transparencyUI) * 100f / 255), "%");
+                panelsTransparency.setOnSeekChanged(new IntegerResponse() {
+                    @Override public boolean onResultRecive(int result) {
+                        AppState.get().transparencyUI = 255 - Math.round(result * 255f / 100);
                         if (onRefresh != null) {
                             onRefresh.run();
                         }
@@ -3986,6 +3985,269 @@ public class DragingDialogs {
         dialog.show(DragingPopup.PREF + "_statusBarSettings");
     }
 
+    /**
+     * Musician's mode settings, all of them in one place: the name on its button and how big
+     * that button is, the page slider and the bookmarks shown with the panels away, the mode's
+     * colour, what the speed bar and tap zones do while the music scrolls, how the tap zones
+     * are drawn, and the marks on the pages. Each change is shown at once, with the panels put
+     * away so it can be seen.
+     */
+    public static void dialogMusicianSettings(final FrameLayout anchor,
+                                              final DocumentController controller,
+                                              final Runnable onRefresh) {
+        DragingPopup dialog = new DragingPopup(R.string.mode_musician, anchor, PREF_WIDTH, PREF_HEIGHT) {
+            @Override public View getContentView(final LayoutInflater inflater) {
+                final View inflate = inflater.inflate(R.layout.dialog_musician_settings, null, false);
+                final Runnable refresh = () -> {
+                    AppState.get().isEditMode = false;
+                    if (onRefresh != null) {
+                        onRefresh.run();
+                    }
+                };
+
+                final EditText musicText = inflate.findViewById(R.id.musicText);
+                musicText.setText(AppState.get().musicText);
+                inflate.findViewById(R.id.musicTextOk).setOnClickListener(v -> {
+                    AppState.get().musicText = musicText.getText().toString();
+                    Keyboards.close(musicText);
+                    refresh.run();
+                });
+
+                final List<Integer> sizeIds = Arrays.asList(AppState.MUSIC_BUTTON_SMALL,
+                                                            AppState.MUSIC_BUTTON_NORMAL,
+                                                            AppState.MUSIC_BUTTON_LARGE);
+                final List<String> sizeNames = Arrays.asList(controller.getString(R.string.small),
+                                                             controller.getString(R.string.normal),
+                                                             controller.getString(R.string.large));
+                final TextView buttonSize = inflate.findViewById(R.id.musicButtonSize);
+                initChoice(buttonSize, sizeNames, sizeIds.indexOf(AppState.get().musicButtonSize), i -> {
+                    AppState.get().musicButtonSize = sizeIds.get(i);
+                    refresh.run();
+                });
+
+                final CheckBox isShowMusicSeekBar = inflate.findViewById(R.id.isShowMusicSeekBar);
+                isShowMusicSeekBar.setChecked(AppState.get().isShowMusicSeekBar);
+                isShowMusicSeekBar.setOnCheckedChangeListener((b, isChecked) -> {
+                    AppState.get().isShowMusicSeekBar = isChecked;
+                    refresh.run();
+                });
+
+                final CheckBox isShowMusicClose = inflate.findViewById(R.id.isShowMusicClose);
+                isShowMusicClose.setChecked(AppState.get().isShowMusicClose);
+                isShowMusicClose.setOnCheckedChangeListener((b, isChecked) -> {
+                    AppState.get().isShowMusicClose = isChecked;
+                    refresh.run();
+                });
+
+                final CheckBox isShowMusicPage1 = inflate.findViewById(R.id.isShowMusicPage1);
+                isShowMusicPage1.setChecked(AppState.get().isShowMusicPage1);
+                isShowMusicPage1.setOnCheckedChangeListener((b, isChecked) -> {
+                    AppState.get().isShowMusicPage1 = isChecked;
+                    refresh.run();
+                });
+
+                final CheckBox isShowBookmarks = inflate.findViewById(R.id.isShowBookmarsPanelInMusicMode);
+                isShowBookmarks.setChecked(AppState.get().isShowBookmarsPanelInMusicMode);
+                isShowBookmarks.setOnCheckedChangeListener((b, isChecked) -> {
+                    AppState.get().isShowBookmarsPanelInMusicMode = isChecked;
+                    refresh.run();
+                });
+
+                initMusicColor(inflate, controller, onRefresh);
+
+                final CustomSeek transparency = inflate.findViewById(R.id.panelsTransparency);
+                transparency.setTitleTextWidth(Dips.dpToPx(100));
+                transparency.init(0, 80, Math.round((255 - AppState.get().transparencyUI) * 100f / 255), "%");
+                transparency.setOnSeekChanged(result -> {
+                    AppState.get().transparencyUI = 255 - Math.round(result * 255f / 100);
+                    refresh.run();
+                    return false;
+                });
+
+                final CheckBox speedScrolling = inflate.findViewById(R.id.isShowMusicSpeedScrolling);
+                speedScrolling.setChecked(AppState.get().isShowMusicSpeedScrolling);
+                speedScrolling.setOnCheckedChangeListener((b, isChecked) -> {
+                    AppState.get().isShowMusicSpeedScrolling = isChecked;
+                    refresh.run();
+                });
+                final CheckBox speedPaused = inflate.findViewById(R.id.isShowMusicSpeedPaused);
+                speedPaused.setChecked(AppState.get().isShowMusicSpeedPaused);
+                speedPaused.setOnCheckedChangeListener((b, isChecked) -> {
+                    AppState.get().isShowMusicSpeedPaused = isChecked;
+                    refresh.run();
+                });
+
+                // Tap zones hidden by the old switch read as seen in neither
+                final boolean zonesOn = AppState.get().isShowRectangularTapZones;
+                final CheckBox zonesScrolling = inflate.findViewById(R.id.isShowMusicTapZonesScrolling);
+                final CheckBox zonesPaused = inflate.findViewById(R.id.isShowMusicTapZonesPaused);
+                zonesScrolling.setChecked(zonesOn && AppState.get().isShowMusicTapZonesScrolling);
+                zonesPaused.setChecked(zonesOn && AppState.get().isShowMusicTapZonesPaused);
+                final OnCheckedChangeListener onZones = (b, isChecked) -> {
+                    AppState.get().isShowMusicTapZonesScrolling = zonesScrolling.isChecked();
+                    AppState.get().isShowMusicTapZonesPaused = zonesPaused.isChecked();
+                    AppState.get().isShowRectangularTapZones = zonesScrolling.isChecked() || zonesPaused.isChecked();
+                    refresh.run();
+                };
+                zonesScrolling.setOnCheckedChangeListener(onZones);
+                zonesPaused.setOnCheckedChangeListener(onZones);
+
+                final CheckBox buttonScrolling = inflate.findViewById(R.id.isShowMusicButtonScrolling);
+                buttonScrolling.setChecked(AppState.get().isShowMusicButtonScrolling);
+                buttonScrolling.setOnCheckedChangeListener((b, isChecked) -> {
+                    AppState.get().isShowMusicButtonScrolling = isChecked;
+                    refresh.run();
+                });
+
+                final CustomSeek speedLine = inflate.findViewById(R.id.musicSpeedLineWidth);
+                speedLine.setTitleTextWidth(Dips.dpToPx(100));
+                speedLine.init(1, 8, AppState.get().musicSpeedLineWidth, "dp");
+                speedLine.setOnSeekChanged(result -> {
+                    AppState.get().musicSpeedLineWidth = result;
+                    refresh.run();
+                    return false;
+                });
+                final CustomSeek zoneLine = inflate.findViewById(R.id.musicTapZoneLineWidth);
+                zoneLine.setTitleTextWidth(Dips.dpToPx(100));
+                zoneLine.init(1, 8, AppState.get().musicTapZoneLineWidth, "dp");
+                zoneLine.setOnSeekChanged(result -> {
+                    AppState.get().musicTapZoneLineWidth = result;
+                    refresh.run();
+                    return false;
+                });
+
+                final TextView tapZoneStyle = inflate.findViewById(R.id.musicTapZoneStyle);
+                final List<String> styleNames = Arrays.asList(controller.getString(R.string.tap_zones_filled),
+                                                              controller.getString(R.string.tap_zones_dotted));
+                initChoice(tapZoneStyle, styleNames, AppState.get().isMusicTapZonesDotted ? 1 : 0, i -> {
+                    AppState.get().isMusicTapZonesDotted = i == 1;
+                    refresh.run();
+                });
+
+                // Everything back as at first, the dialog shown again with it
+                inflate.findViewById(R.id.resetMusicSettings).setOnClickListener(v -> {
+                    AppState.get().musicianDefaults(controller.getActivity());
+                    refresh.run();
+                    controller.updateRendering();
+                    realod();
+                });
+
+                final CheckBox isShowLastPageRed = inflate.findViewById(R.id.isShowLastPageRed);
+                isShowLastPageRed.setChecked(AppState.get().isShowLastPageRed);
+                isShowLastPageRed.setOnCheckedChangeListener((b, isChecked) -> {
+                    AppState.get().isShowLastPageRed = isChecked;
+                    controller.updateRendering();
+                });
+
+                final CheckBox isShowLineDividing = inflate.findViewById(R.id.isShowLineDividing);
+                isShowLineDividing.setChecked(AppState.get().isShowLineDividing);
+                isShowLineDividing.setOnCheckedChangeListener((b, isChecked) -> {
+                    AppState.get().isShowLineDividing = isChecked;
+                    controller.updateRendering();
+                });
+
+                TintUtil.asLinkButtons(inflate);
+                return inflate;
+            }
+        };
+        dialog.show(DragingPopup.PREF + "_musicianSettings");
+    }
+
+    /** A dropdown link showing the chosen one of names, offering the others on a press. */
+    private static void initChoice(TextView link, List<String> names, int chosen, IntConsumer onChosen) {
+        link.setText(names.get(Math.max(0, chosen)));
+        TxtUtils.underlineTextView(link);
+        link.setOnClickListener(v -> {
+            final MyPopupMenu popupMenu = new MyPopupMenu(v.getContext(), v);
+            for (int i = 0; i < names.size(); i++) {
+                final int j = i;
+                popupMenu.getMenu().add(names.get(i)).setOnMenuItemClickListener(item -> {
+                    link.setText(names.get(j));
+                    TxtUtils.underlineTextView(link);
+                    onChosen.accept(j);
+                    return false;
+                });
+            }
+            popupMenu.show();
+        });
+    }
+
+    /**
+     * The musician's mode colour in its settings: its tap zone lines, speed bar and
+     * bookmarks, for the day or the night the book is read in now, with swatches of its own.
+     */
+    private static void initMusicColor(View inflate, DocumentController controller, Runnable onRefresh) {
+        final boolean day = AppState.get().isDayNotInvert;
+        final CustomColorView view = inflate.findViewById(R.id.musicColor);
+        view.getText1().setText(day ? R.string.st_color_day : R.string.st_color_night);
+        view.withDefaultColors(musicSwatches());
+        view.init(MagicHelper.getMusicColor());
+        view.setOnColorChanged(new StringResponse() {
+            @Override public boolean onResultRecive(String string) {
+                if (day) {
+                    AppState.get().musicColorDay = Color.parseColor(string);
+                } else {
+                    AppState.get().musicColorNight = Color.parseColor(string);
+                }
+                AppState.get().isEditMode = false;
+                if (onRefresh != null) {
+                    onRefresh.run();
+                }
+                Keyboards.hideNavigation(controller.getActivity());
+                return false;
+            }
+        });
+        view.setOnLongClickListener(new OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                Dialogs.showEditDialog(v.getContext(), false, view.getTextString(), musicPalette(),
+                        new ResultResponse<String>() {
+                            @Override public boolean onResultRecive(String result) {
+                                if (day) {
+                                    AppState.get().musicColorDays = result;
+                                } else {
+                                    AppState.get().musicColorNights = result;
+                                }
+                                view.withDefaultColors(musicSwatches());
+                                return true;
+                            }
+                        });
+                return true;
+            }
+        });
+    }
+
+    /** Three to choose from, however many the list was edited to hold. */
+    private static List<Integer> musicSwatches() {
+        final List<Integer> colors = StringDB.converToColor(musicPalette());
+        return colors.size() > 3 ? new ArrayList<>(colors.subList(0, 3)) : colors;
+    }
+
+    private static String musicPalette() {
+        return AppState.get().isDayNotInvert ? AppState.get().musicColorDays : AppState.get().musicColorNights;
+    }
+
+    /**
+     * The rotate angle in its button, led by the page turned that far, as in its list. The icon
+     * is coloured as the words: the link button's restyle drops the style's tint and keeps the
+     * leading drawable as it is.
+     */
+    private static void showRotate(TextView rotate) {
+        final int angle = AppState.get().rotate;
+        rotate.setText(MenuBuilderM.rotateName(rotate.getContext(), angle));
+        TxtUtils.underlineTextView(rotate);
+        Drawable icon = ContextCompat.getDrawable(rotate.getContext(), MenuBuilderM.rotateIcon(angle));
+        if (icon == null) {
+            return;
+        }
+        icon = icon.mutate();
+        final int size = Dips.dpToPx(20);
+        icon.setBounds(0, 0, size, size);
+        icon.setColorFilter(new PorterDuffColorFilter(rotate.getCurrentTextColor(), PorterDuff.Mode.SRC_IN));
+        final Drawable[] current = rotate.getCompoundDrawablesRelative();
+        rotate.setCompoundDrawablesRelative(icon, current[1], current[2], current[3]);
+        rotate.setCompoundDrawablePadding(Dips.DP_8);
+    }
+
     public static void dialogPerformanceSettings(final FrameLayout anchor,
                                                  final DocumentController controller,
                                                  final Runnable onRefresh,
@@ -3993,6 +4255,7 @@ public class DragingDialogs {
         AppProfile.save(controller.getActivity());
 
         final int initHash = Objects.appHash();
+        final int initRotate = AppState.get().rotate;
 
         DragingPopup dialog = new DragingPopup(R.string.advanced_settings, anchor, PREF_WIDTH, PREF_HEIGHT) {
             @Override public void beforeCreate() {
@@ -4113,14 +4376,14 @@ public class DragingDialogs {
                     return false;
                 });
 
-                CheckBox isScrollAnimation = inflate.findViewById(R.id.isScrollAnimation);
-                isScrollAnimation.setVisibility(
+                final TextView pageEffect = inflate.findViewById(R.id.pageEffect);
+                ((ViewGroup) pageEffect.getParent()).setVisibility(
                         AppSP.get().readingMode == AppState.READING_MODE_BOOK ? View.VISIBLE : View.GONE);
-                isScrollAnimation.setChecked(AppState.get().isScrollAnimation);
-                isScrollAnimation.setOnCheckedChangeListener(new OnCheckedChangeListener() {
-                    @Override public void onCheckedChanged(final CompoundButton buttonView, final boolean isChecked) {
-                        AppState.get().isScrollAnimation = isChecked;
-                    }
+                PageEffect.bind(pageEffect, () -> {
+                    // The effect may have turned the pages' way with it
+                    final TextView rotate = inflate.findViewById(R.id.rotateViewPager);
+                    rotate.setText(AppState.get().rotateViewPager == 0 ? R.string.horizontal : R.string.vertical);
+                    TxtUtils.underlineTextView(rotate);
                 });
 
                 CheckBox isDisableSwipe = inflate.findViewById(R.id.isEnableVerticalSwipe);
@@ -4174,17 +4437,6 @@ public class DragingDialogs {
                 });
 
 
-                CheckBox isExperimental = inflate.findViewById(R.id.isExperimental);
-                isExperimental.setVisibility(TxtUtils.visibleIf(BookType.EPUB.is(controller.getCurrentBook()
-                                                                                           .getPath())));
-                isExperimental.setText(isExperimental.getText() + " (SVG, MathML)");
-                isExperimental.setChecked(AppState.get().isExperimental);
-                isExperimental.setOnCheckedChangeListener(new OnCheckedChangeListener() {
-                    @Override public void onCheckedChanged(final CompoundButton buttonView, final boolean isChecked) {
-                        AppState.get().isExperimental = isChecked;
-                    }
-                });
-
                 CheckBox isReferenceMode = inflate.findViewById(R.id.isReferenceMode);
                 isReferenceMode.setVisibility(TxtUtils.visibleIf(BookType.EPUB.is(controller.getCurrentBook()
                                                                                             .getPath())));
@@ -4222,6 +4474,11 @@ public class DragingDialogs {
                         AppState.get().isLockPDF = isChecked;
                     }
                 });
+
+                // the same setting as in the app preferences: every book opens on its first page
+                CheckBox isAlwaysOpenOnPage1 = inflate.findViewById(R.id.isAlwaysOpenOnPage1);
+                isAlwaysOpenOnPage1.setChecked(AppState.get().isAlwaysOpenOnPage1);
+                isAlwaysOpenOnPage1.setOnCheckedChangeListener((buttonView, isChecked) -> AppState.get().isAlwaysOpenOnPage1 = isChecked);
 
                 CheckBox alwaysTwoPages = inflate.findViewById(R.id.alwaysTwoPages);
                 alwaysTwoPages.setVisibility(TxtUtils.visibleIf(AppSP.get().readingMode == AppState.READING_MODE_BOOK));
@@ -4294,22 +4551,9 @@ public class DragingDialogs {
                     }
                 });
 
-                isIgnoreAnnotatations.setVisibility(!(AppSP.get().readingMode == AppState.READING_MODE_BOOK) &&
-                                                    BookType.PDF.is(controller.getCurrentBook().getPath()) ?
+                isIgnoreAnnotatations.setVisibility(BookType.PDF.is(controller.getCurrentBook().getPath()) ?
                                                     View.VISIBLE :
                                                     View.GONE);
-
-                CheckBox isSaveAnnotatationsAutomatically = inflate.findViewById(R.id.isSaveAnnotatationsAutomatically);
-                isSaveAnnotatationsAutomatically.setChecked(AppState.get().isSaveAnnotatationsAutomatically);
-                isSaveAnnotatationsAutomatically.setOnCheckedChangeListener(new OnCheckedChangeListener() {
-                    @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                        AppState.get().isSaveAnnotatationsAutomatically = isChecked;
-                    }
-                });
-
-                isSaveAnnotatationsAutomatically.setVisibility(
-                        !(AppSP.get().readingMode == AppState.READING_MODE_BOOK) &&
-                        BookType.PDF.is(controller.getCurrentBook().getPath()) ? View.VISIBLE : View.GONE);
 
                 CheckBox isCutRTL = inflate.findViewById(R.id.isCutRTL);
                 isCutRTL.setVisibility(View.GONE);
@@ -4320,72 +4564,6 @@ public class DragingDialogs {
                     }
                 });
 
-                final TextView pageQuality = inflate.findViewById(R.id.pageQuality);
-                ((ViewGroup) pageQuality.getParent()).setVisibility(
-                        AppSP.get().readingMode == AppState.READING_MODE_BOOK &&
-                        !ExtUtils.isTextFomat(controller.getCurrentBook().getPath()) ? View.VISIBLE : View.GONE);
-                pageQuality.setText((int) (AppState.get().pageQuality * 100) + "%");
-                TxtUtils.underlineTextView(pageQuality);
-                pageQuality.setOnClickListener(new OnClickListener() {
-                    @Override public void onClick(View v) {
-                        final PopupMenu popupMenu = new PopupMenu(v.getContext(), v);
-                        for (float i = 0.5f; i < 2.1f; i += 0.1f) {
-                            final float quality = i;
-                            popupMenu.getMenu()
-                                     .add((int) (i * 100) + "%")
-                                     .setOnMenuItemClickListener(new OnMenuItemClickListener() {
-                                         @Override public boolean onMenuItemClick(MenuItem item) {
-                                             AppState.get().pageQuality = quality;
-                                             pageQuality.setText((int) (AppState.get().pageQuality * 100) + "%");
-                                             TxtUtils.underlineTextView(pageQuality);
-                                             return false;
-                                         }
-                                     });
-                        }
-                        popupMenu.show();
-                    }
-                });
-
-                final TextView pagesInMemory = inflate.findViewById(R.id.pagesInMemory);
-                ((ViewGroup) pagesInMemory.getParent()).setVisibility(
-                        AppSP.get().readingMode == AppState.READING_MODE_BOOK ? View.VISIBLE : View.GONE);
-
-                pagesInMemory.setText("" + AppState.get().pagesInMemory);
-                TxtUtils.underlineTextView(pagesInMemory);
-                pagesInMemory.setOnClickListener(new OnClickListener() {
-                    @Override public void onClick(View v) {
-                        final PopupMenu popupMenu = new PopupMenu(v.getContext(), v);
-
-                        popupMenu.getMenu().add("" + 1).setOnMenuItemClickListener(new OnMenuItemClickListener() {
-                            @Override public boolean onMenuItemClick(MenuItem item) {
-                                AppState.get().pagesInMemory = 1;
-                                pagesInMemory.setText("" + AppState.get().pagesInMemory);
-                                TxtUtils.underlineTextView(pagesInMemory);
-                                return false;
-                            }
-                        });
-
-                        popupMenu.getMenu().add("" + 3).setOnMenuItemClickListener(new OnMenuItemClickListener() {
-                            @Override public boolean onMenuItemClick(MenuItem item) {
-                                AppState.get().pagesInMemory = 3;
-                                pagesInMemory.setText("" + AppState.get().pagesInMemory);
-                                TxtUtils.underlineTextView(pagesInMemory);
-                                return false;
-                            }
-                        });
-
-                        popupMenu.getMenu().add("" + 5).setOnMenuItemClickListener(new OnMenuItemClickListener() {
-                            @Override public boolean onMenuItemClick(MenuItem item) {
-                                AppState.get().pagesInMemory = 5;
-                                pagesInMemory.setText("" + AppState.get().pagesInMemory);
-                                TxtUtils.underlineTextView(pagesInMemory);
-                                return false;
-                            }
-                        });
-
-                        popupMenu.show();
-                    }
-                });
 
                 ///
                 final TextView inactivityTime = inflate.findViewById(R.id.inactivityTime);
@@ -4442,22 +4620,15 @@ public class DragingDialogs {
 
                 ///
 
+                // The page's rotation is set here only, in the paged and the vertical scroll
+                // views: the dialog's close makes the view again with it
                 final TextView rotate = inflate.findViewById(R.id.rotate);
                 ((ViewGroup) rotate.getParent()).setVisibility(
-                        AppSP.get().readingMode == AppState.READING_MODE_BOOK ? View.VISIBLE : View.GONE);
+                        AppSP.get().readingMode == AppState.READING_MODE_BOOK
+                                || AppSP.get().readingMode == AppState.READING_MODE_SCROLL ? View.VISIBLE : View.GONE);
 
-                rotate.setText("" + AppState.get().rotate + "°");
-                TxtUtils.underlineTextView(rotate);
-                rotate.setOnClickListener(new OnClickListener() {
-                    @SuppressLint("NewApi") @Override public void onClick(View v) {
-                        MenuBuilderM.addRotateMenu(rotate, null, new Runnable() {
-                            @Override public void run() {
-                                rotate.setText("" + AppState.get().rotate + "°");
-                                TxtUtils.underlineTextView(rotate);
-                            }
-                        }).show();
-                    }
-                });
+                showRotate(rotate);
+                rotate.setOnClickListener(v -> MenuBuilderM.rotateMenu(rotate, () -> showRotate(rotate)).show());
                 {
                     final TextView tapzoneSize = inflate.findViewById(R.id.tapzoneSize);
                     tapzoneSize.setText("" + AppState.get().tapzoneSize + "%");
@@ -4482,32 +4653,6 @@ public class DragingDialogs {
                         }
                     });
                 }
-                // double tap
-                {
-                    final TextView antiAliasLevel = inflate.findViewById(R.id.antiAliasLevel);
-                    antiAliasLevel.setText("" + AppState.get().antiAliasLevel);
-                    TxtUtils.underlineTextView(antiAliasLevel);
-                    antiAliasLevel.setOnClickListener(new OnClickListener() {
-                        @SuppressLint("NewApi") @Override public void onClick(View v) {
-                            final PopupMenu popupMenu = new PopupMenu(v.getContext(), v);
-                            for (int i = 1; i <= 8; i += 1) {
-                                final int number = i;
-                                popupMenu.getMenu()
-                                         .add("" + i)
-                                         .setOnMenuItemClickListener(new OnMenuItemClickListener() {
-                                             @Override public boolean onMenuItemClick(MenuItem item) {
-                                                 AppState.get().antiAliasLevel = number;
-                                                 antiAliasLevel.setText("" + AppState.get().antiAliasLevel);
-                                                 TxtUtils.underlineTextView(antiAliasLevel);
-                                                 return false;
-                                             }
-                                         });
-                            }
-                            popupMenu.show();
-                        }
-                    });
-                }
-
                 final List<String> doubleTapNames = Arrays.asList(//
                                                                   controller.getString(R.string.db_auto_scroll),
                                                                   //
@@ -4663,6 +4808,8 @@ public class DragingDialogs {
                                                                  R.string.horizontal :
                                                                  R.string.vertical);
                                          TxtUtils.underlineTextView(rotateViewPager);
+                                         // The page effect goes the new way too
+                                         PageEffect.show(inflate.findViewById(R.id.pageEffect));
                                          return false;
                                      }
                                  });
@@ -4675,6 +4822,8 @@ public class DragingDialogs {
                                                                  R.string.horizontal :
                                                                  R.string.vertical);
                                          TxtUtils.underlineTextView(rotateViewPager);
+                                         // The page effect goes the new way too
+                                         PageEffect.show(inflate.findViewById(R.id.pageEffect));
                                          return false;
                                      }
                                  });
@@ -4738,31 +4887,6 @@ public class DragingDialogs {
 
                 // BETA
 
-                final CustomSeek decodingThreadPriority = inflate.findViewById(R.id.decodingThreadPriority);
-                decodingThreadPriority.init(Thread.MIN_PRIORITY,
-                                            Thread.MAX_PRIORITY,
-                                            CoreSettings.get().decodingThreadPriority);
-                decodingThreadPriority.setOnSeekChanged(new IntegerResponse() {
-                    @Override public boolean onResultRecive(int result) {
-                        CoreSettings.get().decodingThreadPriority = result;
-                        AppState.get().helpHash++;
-                        return false;
-                    }
-                });
-                Views.visibleInBeta(decodingThreadPriority);
-
-                final CustomSeek drawThreadPriority = inflate.findViewById(R.id.drawThreadPriority);
-                drawThreadPriority.init(Thread.MIN_PRIORITY,
-                                        Thread.MAX_PRIORITY,
-                                        CoreSettings.get().drawThreadPriority);
-                drawThreadPriority.setOnSeekChanged(new IntegerResponse() {
-                    @Override public boolean onResultRecive(int result) {
-                        CoreSettings.get().drawThreadPriority = result;
-                        AppState.get().helpHash++;
-                        return false;
-                    }
-                });
-                Views.visibleInBeta(drawThreadPriority);
 
                 // The links in this dialog are drawn as ringed buttons, as the settings
                 // panel draws its own.
@@ -4778,7 +4902,12 @@ public class DragingDialogs {
                     if (onRefresh != null) {
                         onRefresh.run();
                     }
-                    controller.restartActivity();
+                    if (initRotate != AppState.get().rotate) {
+                        // The pages are made again turned: the strokes drawn on them first
+                        controller.restartWithAnnotationsSaved();
+                    } else {
+                        controller.restartActivity();
+                    }
                 }
             }
         });
@@ -4877,7 +5006,9 @@ public class DragingDialogs {
                     final PopupMenu popupMenu = new PopupMenu(v.getContext(), v);
                     File rootFiles = AppProfile.SYNC_FOLDER_DEVICE_PROFILE;
 
-                    for (File file : rootFiles.listFiles()) {
+                    // null when the folder cannot be read
+                    final File[] styles = rootFiles.listFiles();
+                    for (File file : styles == null ? new File[0] : styles) {
                         String name = file.getName();
                         if (name.endsWith(".css")) {
                             popupMenu.getMenu().add(name).setOnMenuItemClickListener(item -> {
@@ -5594,6 +5725,14 @@ public class DragingDialogs {
                     }
                 });
 
+                // Musician's mode has settings of its own, offered beside the status bar's
+                if (controller.isMusicianMode()) {
+                    final TextView musicianSettings = TxtUtils.underlineTextView(inflate.findViewById(R.id.musicianSettings));
+                    musicianSettings.setVisibility(View.VISIBLE);
+                    inflate.findViewById(R.id.musicianSettingsDiv).setVisibility(View.VISIBLE);
+                    musicianSettings.setOnClickListener(v -> dialogMusicianSettings(anchor, controller, onRefresh));
+                }
+
                 // The font size of the engine laying this book out: foliate-js keeps its own
                 final boolean foliateFont = controller.getCodecDocument() instanceof FoliateDocument;
                 final CustomSeek fontSizeSp = inflate.findViewById(R.id.fontSizeSp);
@@ -5714,17 +5853,62 @@ public class DragingDialogs {
 
                 // orientation end
 
+                // The engine is picked when a book opens, so another one takes reopening this one
+                final View epubEngineRow = inflate.findViewById(R.id.epubEngineRow);
+                epubEngineRow.setVisibility(TxtUtils.visibleIf(Engines.IS_ENGINE_CHOICE && controller.isTextFormat()
+                        && FoliateContext.isWebViewSupported()));
+                if (AppState.get().epubEngine == AppState.EPUB_ENGINE_FOLIATE) {
+                    final ImageView epubEngineIcon = inflate.findViewById(R.id.epubEngineIcon);
+                    epubEngineIcon.setImageResource(R.drawable.glyphicons_670_dashboard_fast);
+                }
+                final TextView epubEngine = inflate.findViewById(R.id.epubEngine);
+                epubEngine.setText(EpubEngineMenu.name(epubEngine.getContext(), AppState.get().epubEngine));
+                TxtUtils.underlineTextView(epubEngine);
+                epubEngine.setOnClickListener(v -> EpubEngineMenu.show(v, controller::restartActivity,
+                        () -> epubEngine.setText(EpubEngineMenu.name(epubEngine.getContext(), AppState.get().epubEngine))));
+
+                // The same for a PDF. Strokes drawn but not saved are asked about first, as on
+                // closing the book, since reopening it in the other engine would drop them.
+                inflate.findViewById(R.id.pdfEngineRow).setVisibility(TxtUtils.visibleIf(Engines.IS_ENGINE_CHOICE
+                        && BookType.PDF.is(controller.getCurrentBook().getPath())));
+                if (AppState.get().pdfEngine == AppState.PDF_ENGINE_PDFIUM) {
+                    final ImageView pdfEngineIcon = inflate.findViewById(R.id.pdfEngineIcon);
+                    pdfEngineIcon.setImageResource(R.drawable.glyphicons_670_dashboard_fast);
+                }
+                final TextView pdfEngine = inflate.findViewById(R.id.pdfEngine);
+                pdfEngine.setText(PdfEngineMenu.name(pdfEngine.getContext(), AppState.get().pdfEngine));
+                TxtUtils.underlineTextView(pdfEngine);
+                pdfEngine.setOnClickListener(v -> PdfEngineMenu.show(v, controller::restartWithAnnotationsSaved));
+
+                // What becomes of the strokes drawn on this PDF as it closes
+                inflate.findViewById(R.id.annotationsSaveRow).setVisibility(TxtUtils.visibleIf(controller.isAnnotationsInsideDocument()));
+                final TextView annotationsSave = inflate.findViewById(R.id.annotationsSave);
+                annotationsSave.setText(AnnotationsSaveMenu.name(annotationsSave.getContext(), AppState.get().annotationsSaveMode));
+                TxtUtils.underlineTextView(annotationsSave);
+                annotationsSave.setOnClickListener(v -> AnnotationsSaveMenu.show(v, () -> {
+                    annotationsSave.setText(AnnotationsSaveMenu.name(annotationsSave.getContext(), AppState.get().annotationsSaveMode));
+                    TxtUtils.underlineTextView(annotationsSave);
+                    fitBesideName(inflate.findViewById(R.id.annotationsSaveRow), inflate.findViewById(R.id.annotationsSaveTop),
+                            inflate.findViewById(R.id.annotationsSaveName), annotationsSave);
+                }));
+                fitBesideName(inflate.findViewById(R.id.annotationsSaveRow), inflate.findViewById(R.id.annotationsSaveTop),
+                        inflate.findViewById(R.id.annotationsSaveName), annotationsSave);
+
                 BrightnessHelper.showBlueLigthDialogAndBrightness(controller.getActivity(), inflate, onRefresh);
 // brightness end
 // dicts
 
                 final TextView selectedDictionaly = inflate.findViewById(R.id.selectedDictionaly);
                 selectedDictionaly.setText(DialogTranslateFromTo.getSelectedDictionaryUnderline());
+                fitBesideName(inflate.findViewById(R.id.dictionaryRow), inflate.findViewById(R.id.dictionaryTop),
+                        inflate.findViewById(R.id.isRememberDictionary), selectedDictionaly);
                 selectedDictionaly.setOnClickListener(new OnClickListener() {
                     @Override public void onClick(View v) {
                         DialogTranslateFromTo.show(controller.getActivity(), false, new Runnable() {
                             @Override public void run() {
                                 selectedDictionaly.setText(DialogTranslateFromTo.getSelectedDictionaryUnderline());
+                                fitBesideName(inflate.findViewById(R.id.dictionaryRow), inflate.findViewById(R.id.dictionaryTop),
+                                        inflate.findViewById(R.id.isRememberDictionary), selectedDictionaly);
                             }
                         }, false);
                     }
@@ -5841,6 +6025,9 @@ public class DragingDialogs {
 // View.GONE);
 
                 final int padding = Dips.dpToPx(3);
+                // The row is laid out again on a pick, so the tick moves to the colour picked
+                final Runnable[] relayColors = new Runnable[1];
+                final boolean named = controller.isTextFormat() || AppState.get().isCustomizeBgAndColors;
                 final Runnable colorsLine = new Runnable() {
                     @Override public void run() {
                         // TODO Auto-generated method stub
@@ -5870,6 +6057,17 @@ public class DragingDialogs {
                             swatch.setColor(bg);
                             swatch.setCornerRadius(Dips.dpToPx(BorderTextView.RADIUS_DP));
                             t1.setBackground(swatch);
+                            t1.setBordered(isDay);
+                            // The day colours and the night ones each have theirs in use ticked
+                            final boolean inUse = isDay
+                                    ? !AppState.get().isUseBGImageDay && AppState.get().colorDayBg == bg
+                                      && (!named || AppState.get().colorDayText == text)
+                                    : !AppState.get().isUseBGImageNight && AppState.get().colorNigthBg == bg
+                                      && (!named || AppState.get().colorNigthText == text);
+                            // Underlined in the swatch's own text colour where it shows a name,
+                            // in black or white on the colour where it does not
+                            TintUtil.underlineInUse(t1, inUse, named ? text
+                                    : MagicHelper.isColorDark(bg) ? Color.WHITE : Color.BLACK);
                             if (controller.isTextFormat() || AppState.get().isCustomizeBgAndColors) {
                                 t1.setText(name);
                                 t1.setTextColor(text);
@@ -5903,6 +6101,7 @@ public class DragingDialogs {
 
                                     TintUtil.setTintImageWithAlpha(onDayColorImage, AppState.get().colorDayText);
                                     TintUtil.setTintImageWithAlpha(onNigthColorImage, AppState.get().colorNigthText);
+                                    lc.post(relayColors[0]);
                                 }
                             });
                             lc.addView(t1);
@@ -5918,6 +6117,7 @@ public class DragingDialogs {
                             t1.setScaleType(ScaleType.FIT_XY);
 
                             t1.setImageDrawable(MagicHelper.getBgImageDayDrawable(false));
+                            TintUtil.underlineInUse(t1, AppState.get().isUseBGImageDay, Color.BLACK);
 
                             t1.setOnClickListener(new OnClickListener() {
                                 @Override public void onClick(View v) {
@@ -5931,6 +6131,7 @@ public class DragingDialogs {
                                     AppState.get().isUseBGImageDay = true;
 
                                     TintUtil.setTintImageWithAlpha(onDayColorImage, AppState.get().colorDayText);
+                                    lc.post(relayColors[0]);
                                 }
                             });
                             lc.addView(t1, AppState.get().readColors.split(";").length / 2);
@@ -5947,6 +6148,7 @@ public class DragingDialogs {
                             t2.setScaleType(ScaleType.FIT_XY);
 
                             t2.setImageDrawable(MagicHelper.getBgImageNightDrawable(false));
+                            TintUtil.underlineInUse(t2, AppState.get().isUseBGImageNight, Color.WHITE);
 
                             t2.setOnClickListener(new OnClickListener() {
                                 @Override public void onClick(View v) {
@@ -5958,6 +6160,7 @@ public class DragingDialogs {
                                     textNigthColor.setBackground(MagicHelper.getBgImageNightDrawable(false));
                                     AppState.get().isUseBGImageNight = true;
                                     TintUtil.setTintImageWithAlpha(onNigthColorImage, AppState.get().colorNigthText);
+                                    lc.post(relayColors[0]);
                                 }
                             });
                             lc.addView(t2);
@@ -5968,6 +6171,7 @@ public class DragingDialogs {
                         }
                     }
                 };
+                relayColors[0] = colorsLine;
                 colorsLine.run();
 
                 // The two panels and every swatch under them are cut to the round their
@@ -6037,6 +6241,11 @@ public class DragingDialogs {
                                                           });
                                 return false;
                             });
+
+                final String engineName = controller.getEngineName();
+                if (engineName != null) {
+                    titlePopupMenu.getMenu().add(engineName);
+                }
 
                 inflate.findViewById(R.id.moreReadColorSettings).setOnClickListener(new OnClickListener() {
                     @Override public void onClick(View v) {

@@ -15,6 +15,7 @@ import com.foobnix.android.utils.Vibro;
 import com.foobnix.model.AppSP;
 import com.foobnix.model.AppState;
 import com.foobnix.pdf.info.AnnotationsFinder;
+import com.foobnix.pdf.search.activity.msg.MessageEditMark;
 import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.pdf.info.R;
 import com.foobnix.pdf.info.model.AnnotationType;
@@ -126,6 +127,23 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
         if (clickUtils.isClickCenter(e.getX(), e.getY())) {
             docCtrl.onDoubleTap((int) e.getX(), (int) e.getY());
             // listener.onZoomInc();
+            return true;
+        }
+        // Two quick taps at an edge are two turns: the second comes as a double tap and not as a
+        // tap of its own, so it would be lost - every other tap when the screen is turned a
+        // little at a time and tapped quickly
+        if (AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN) {
+            return true;
+        }
+        updateBorders();
+        if (clickUtils.isClickRight(e.getX(), e.getY())) {
+            docCtrl.onRightPress();
+        } else if (clickUtils.isClickLeft(e.getX(), e.getY())) {
+            docCtrl.onLeftPress();
+        } else if (clickUtils.isClickTop(e.getX(), e.getY())) {
+            docCtrl.onTopPress();
+        } else if (clickUtils.isClickBottom(e.getX(), e.getY())) {
+            docCtrl.onBottomPress();
         }
         return true;
     }
@@ -135,6 +153,7 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
 
     @Override
     public boolean onDown(final MotionEvent e) {
+        clearPending();
         EventBus.getDefault().post(new MessagePageXY(MessagePageXY.TYPE_HIDE));
         isScrollFinished = avc.getView().getScroller().isFinished();
         if (!isScrollFinished) {
@@ -174,7 +193,11 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
 
         if (!(AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN) && !AppState.get().isIgnoreAnnotatations || AppState.get().editWith == AppState.EDIT_DELETE) {
             alowConfirm = false;
-            Annotation annotation2 = avc.isAnnotationTap(e.getX(), e.getY());
+            // A drawing ahead of anything else under the tap: a page can carry a link over all of it
+            Annotation annotation2 = avc.drawingAt(e.getX(), e.getY());
+            if (annotation2 == null) {
+                annotation2 = avc.isAnnotationTap(e.getX(), e.getY());
+            }
 
             if (annotation2 == null && AppState.get().editWith == AppState.EDIT_DELETE) {
                 // Librera's own marks, which every format can have - the eraser removes one the
@@ -193,8 +216,24 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
 
             if (annotation2 == null && annotation != null) {
                 annotation = null;
+                docCtrl.selectedAnnotation = null;
                 avc.selectAnnotation(null);
                 return true;
+            }
+
+            if (annotation2 == null) {
+                final Pair<Page, AnnotationsFinder.Drawn> mark = avc.isMarkTap(e.getX(), e.getY());
+                if (mark != null) {
+                    EventBus.getDefault().post(new MessageEditMark(mark.second.annotation,
+                            avc::toggleRenderingEffects, () -> {
+                                final java.util.List<AnnotationsFinder.Drawn> marks =
+                                        new java.util.ArrayList<AnnotationsFinder.Drawn>(mark.first.marks);
+                                marks.remove(mark.second);
+                                mark.first.marks = marks;
+                                avc.toggleRenderingEffects();
+                            }));
+                    return true;
+                }
             }
             annotation = annotation2;
 
@@ -208,6 +247,8 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
                     if (annotation.type == AnnotationType.TEXT) {
                         docCtrl.showAnnotation(annotation);
                     } else {
+                        // Picked out, so the drawing panel opening for it offers to erase it
+                        docCtrl.selectedAnnotation = annotation;
                         docCtrl.showEditDialogIfNeed();
                     }
                 }
@@ -220,6 +261,14 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
                     if (TxtUtils.isFooterNote(text)) {
                         AppState.get().selectedText = text;
                         avc.processLongTap(true, e, e, true);
+                        docCtrl.onLongPress(e);
+                        return false;
+                    }
+                    // A reference without brackets: only a link in the book tells it from a number
+                    final String note = avc.isInternalLinkTap(e.getX(), e.getY()) ? docCtrl.getTappedNote(text) : null;
+                    if (note != null) {
+                        avc.processLongTap(true, e, e, true);
+                        AppState.get().selectedText = note;
                         docCtrl.onLongPress(e);
                         return false;
                     }
@@ -254,7 +303,13 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
             docCtrl.onBottomPress();
 
         } else if (clickUtils.isClickCenter(e.getX(), e.getY())) {
-            // docCtrl.onSingleTap();
+            if (AppState.get().doubleClickAction1 == AppState.DOUBLE_CLICK_NOTHING) {
+                // No double tap to wait for: the panels come at once, not once the system has
+                // ruled one out (300 ms)
+                alowConfirm = false;
+                docCtrl.onSingleTap();
+                return true;
+            }
             alowConfirm = true;
             return false;
         }
@@ -279,6 +334,7 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
             if (AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN) {
                 return false;
             }
+            applyPending(); // the fling goes on from where the fingers left the page
             final Rect l = avc.getScrollLimits();
             float x = vX, y = vY;
             if (Math.abs(vX / vY) < 0.5) {
@@ -308,9 +364,49 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
      * @see android.view.GestureDetector.SimpleOnGestureListener#onScroll(android.view.MotionEvent,
      * android.view.MotionEvent, float, float)
      */
-    long t;
+    // Moves and zoom waiting for the next frame. Touch events come faster than frames on some
+    // screens and slower on others; each frame applies, once, all that came since the last one.
+    // A timer instead (10 ms for a move, 25 ms for a zoom) skipped frames at random, and the
+    // whole pixels it scrolled by dropped the fractions of every move.
+    private float pendingDx, pendingDy;
+    private float pendingZoom = 1f;
+    private float zoomFocusX, zoomFocusY;
+    private boolean framePosted;
+    private final Runnable applyFrame = this::applyPending;
 
-    int d1, d2;
+    private void postFrame() {
+        if (!framePosted) {
+            framePosted = true;
+            avc.getView().getView().postOnAnimation(applyFrame);
+        }
+    }
+
+    private void applyPending() {
+        framePosted = false;
+        if (pendingZoom != 1f) {
+            final float factor = pendingZoom;
+            pendingZoom = 1f;
+            avc.getView().setZoomFocus(zoomFocusX, zoomFocusY);
+            try {
+                avc.base.getZoomModel().scaleZoom(factor);
+            } finally {
+                avc.getView().setZoomFocus(Float.NaN, Float.NaN);
+            }
+        }
+        final int dx = (int) pendingDx;
+        final int dy = (int) pendingDy;
+        if (dx != 0 || dy != 0) {
+            // the fractions stay for the next frame
+            pendingDx -= dx;
+            pendingDy -= dy;
+            avc.getView().scrollBy(dx, dy);
+        }
+    }
+
+    private void clearPending() {
+        pendingDx = pendingDy = 0;
+        pendingZoom = 1f;
+    }
 
     @Override
     public boolean onScroll(final MotionEvent e1, final MotionEvent e2, final float distanceX, final float distanceY) {
@@ -320,26 +416,11 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
         if (brightnessHelper.onActionMove(e2)) {
             return true;
         }
-        final float x = distanceX, y = distanceY;
-        d1 += x;
-        d2 += y;
-
-        long delta = System.currentTimeMillis() - t;
-        long value = AppSP.get().isLocked ? 5 : 10;
-
-        if (delta > value) {
-            t = System.currentTimeMillis();
-            if (isNoLock() || (e2.getPointerCount() == 2 && !(AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN) && AppState.get().isZoomInOutWithLock)) {
-                avc.getView().scrollBy(d1, d2);
-            } else {
-                avc.getView().scrollBy(0, d2);
-            }
-            d1 = d2 = 0;
-            LOG.d("onScroll yes", avc.getView().getScrollY(), avc.getView().getHeight(), avc.getScrollLimits().bottom);
-
+        if (isNoLock() || (e2.getPointerCount() == 2 && !(AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN) && AppState.get().isZoomInOutWithLock)) {
+            pendingDx += distanceX;
         }
-
-
+        pendingDy += distanceY;
+        postFrame();
         return true;
     }
 
@@ -400,9 +481,6 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
      * float)
      */
 
-    long time = 0;
-    float factor1 = 1;
-
     @Override
     public void onTwoFingerPinch(final MotionEvent e, final float oldDistance, final float newDistance) {
         LOG.d("onTwoFingerPinch", oldDistance, newDistance);
@@ -415,15 +493,16 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
             }
         }
 
-        final float factor = (float) Math.sqrt(newDistance / oldDistance);
-        factor1 *= factor;
-        long delta = System.currentTimeMillis() - time;
-        if (delta > 25) {
-            time = System.currentTimeMillis();
-            avc.base.getZoomModel().scaleZoom(factor1);
-            factor1 = 1;
+        if (oldDistance <= 0 || newDistance <= 0) {
+            return;
         }
-
+        // As far as the fingers spread: the page stays under both of them. The square root of it
+        // zoomed half as much, and the page slid from under the fingers.
+        pendingZoom *= newDistance / oldDistance;
+        // e is the middle of the fingers
+        zoomFocusX = e.getX();
+        zoomFocusY = e.getY();
+        postFrame();
     }
 
     /**
@@ -442,6 +521,7 @@ public class AdvGuestureDetector extends SimpleOnGestureListener implements IMul
             }
         }
 
+        applyPending(); // the last step before the zoom is committed
         avc.base.getZoomModel().commit();
     }
 

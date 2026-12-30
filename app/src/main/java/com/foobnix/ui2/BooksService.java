@@ -14,8 +14,11 @@ public class BooksService {
     public static String RESULT_SYNC_FINISH = "RESULT_SYNC_FINISH";
     public static String RESULT_SEARCH_FINISH = "RESULT_SEARCH_FINISH";
     public static String RESULT_BUILD_LIBRARY = "RESULT_BUILD_LIBRARY";
+    public static final String EXTRA_PERCENT = "percent";
     public static String RESULT_SEARCH_COUNT = "RESULT_SEARCH_COUNT";
     public static String RESULT_NOTIFY_ALL = "RESULT_NOTIFY_ALL";
+    /** A scan going on has saved more books: the library can show them already. */
+    public static final String RESULT_BOOKS_SAVED = "RESULT_BOOKS_SAVED";
 
     public static String RESULT_SEARCH_MESSAGE_TXT = "RESULT_SEARCH_MESSAGE_TXT";
 

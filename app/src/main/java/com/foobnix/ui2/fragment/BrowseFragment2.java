@@ -228,19 +228,35 @@ import java.util.Map;
     private static Drawable openAsBookButton() {
         GradientDrawable face = new GradientDrawable();
         face.setCornerRadius(Dips.DP_50);
-        face.setColor(TintUtil.color);
-        face.setAlpha(AppsConfig.APP_TRANSPARENCY);
+        // On Ink the header is paper white, and the button on it a black ring on white
+        if (isInk()) {
+            face.setColor(Color.WHITE);
+            face.setStroke(Dips.DP_1, Color.BLACK);
+        } else {
+            face.setColor(TintUtil.color);
+            face.setAlpha(TintUtil.panelAlpha());
+        }
 
         GradientDrawable mask = new GradientDrawable();
         mask.setCornerRadius(Dips.DP_50);
         mask.setColor(Color.WHITE);
 
-        return new RippleDrawable(ColorStateList.valueOf(Color.argb(60, 255, 255, 255)), face, mask);
+        int ripple = isInk() ? Color.argb(60, 0, 0, 0) : Color.argb(60, 255, 255, 255);
+        return new RippleDrawable(ColorStateList.valueOf(ripple), face, mask);
+    }
+
+    /** The folder path on the header: white on the tint, black on Ink's paper white. */
+    private int pathInk() {
+        return isInk() ? Color.BLACK : ContextCompat.getColor(requireContext(), R.color.white);
+    }
+
+    private static boolean isInk() {
+        return AppState.get().appTheme == AppState.THEME_INK;
     }
 
     private int openAsBookInk() {
         if (isOpenAsBookInHeader()) {
-            return Color.WHITE;
+            return isInk() ? Color.BLACK : Color.WHITE;
         }
         return getActivity() instanceof MainTabs2 ? TintUtil.getColorInDayNighth() :
                 TintUtil.getColorInDayNighthBook();
@@ -284,7 +300,10 @@ import java.util.Map;
                 }
             });
             card.setClipToOutline(true);
-            ((TextView) view.findViewById(R.id.text1)).setTextColor(Color.WHITE);
+            ((TextView) view.findViewById(R.id.text1)).setTextColor(isInk() ? Color.BLACK : Color.WHITE);
+            if (isInk()) {
+                TintUtil.setTintImageNoAlpha((ImageView) view.findViewById(R.id.starIconDir), Color.BLACK);
+            }
         }
 
         starIcon = (ImageView) view.findViewById(R.id.starIcon);
@@ -300,8 +319,7 @@ import java.util.Map;
 
             @Override public boolean onLongClick(View v) {
                 AppState.get().sortByReverse = !AppState.get().sortByReverse;
-                onSort.setImageResource(AppState.get().sortByReverse ? R.drawable.glyphicons_477_sort_attributes_alt :
-                        R.drawable.glyphicons_476_sort_attributes);
+                onSort.setImageResource(PopupHelper.sortIcon(!AppState.get().sortByReverse));
                 populate();
                 return true;
             }
@@ -323,8 +341,7 @@ import java.util.Map;
         });
         openAsBook.setVisibility(View.GONE);
 
-        onSort.setImageResource(AppState.get().sortByReverse ? R.drawable.glyphicons_477_sort_attributes_alt :
-                R.drawable.glyphicons_476_sort_attributes);
+        onSort.setImageResource(PopupHelper.sortIcon(!AppState.get().sortByReverse));
 
         onSort.setContentDescription(getString(R.string.cd_sort_results));
 
@@ -670,6 +687,7 @@ import java.util.Map;
                 }
 
                 if (result.getCusType() != null && result.getCusType() == FileMetaAdapter.DISPLAY_TYPE_DIRECTORY) {
+                    focusListAfterUpdate(0);
                     displayAnyPath(result.getPath());
                     if (fragmentType == TYPE_SELECT_FOLDER) {
                         editPath.setText(fragmentText);
@@ -719,6 +737,7 @@ import java.util.Map;
                         getActivity().getString(R.string.by_date), //
                         getActivity().getString(R.string.publication_date), //
                         getActivity().getString(R.string.by_size), //
+                        getActivity().getString(R.string.by_number_of_pages), //
                         getActivity().getString(R.string.by_file_name), //
                         getActivity().getString(R.string.by_title), //
                         getActivity().getString(R.string.by_author), //
@@ -730,6 +749,7 @@ import java.util.Map;
                         AppState.BR_SORT_BY_DATE, //
                         AppState.BR_SORT_BY_YEAR, //
                         AppState.BR_SORT_BY_SIZE, //
+                        AppState.BR_SORT_BY_PAGES, //
                         AppState.BR_SORT_BY_PATH, //
                         AppState.BR_SORT_BY_TITLE, //
                         AppState.BR_SORT_BY_AUTHOR, //
@@ -738,6 +758,12 @@ import java.util.Map;
                                                        );//
 
                 MyPopupMenu menu = new MyPopupMenu(getActivity(), v);
+                PopupHelper.addSortOrder(menu, !AppState.get().sortByReverse,
+                        PopupHelper.sortName(names, ids, AppState.get().sortByBrowse), () -> {
+                    AppState.get().sortByReverse = !AppState.get().sortByReverse;
+                    onSort.setImageResource(PopupHelper.sortIcon(!AppState.get().sortByReverse));
+                    populate();
+                });
                 for (int i = 0; i < names.size(); i++) {
                     String name = names.get(i);
                     final int j = i;
@@ -1086,6 +1112,39 @@ import java.util.Map;
 
     }
 
+    /**
+     * The folder above a storage folder, {@code .../tree/<granted id>/document/<folder id>}. Some
+     * providers (CIFS) end the id of a folder with a slash, and the parent's has to end with one
+     * too. Nothing above the granted folder can be read, so the way up ends there; an id that is
+     * not a path does not tell its parent, and leads there as well.
+     *
+     * @return the parent uri, or null for the granted folder itself
+     */
+    static String safParentPath(String path) {
+        int document = path.contains("/tree/") ? path.indexOf("/document/") : -1;
+        if (document < 0) {
+            return null;
+        }
+        String granted = path.substring(0, document);
+        String grantedId = trimSafSlashes(granted.substring(granted.lastIndexOf('/') + 1));
+        String id = path.substring(document + "/document/".length());
+        String folderId = trimSafSlashes(id);
+        if (folderId.equals(grantedId)) {
+            return null;
+        }
+        int slash = folderId.lastIndexOf("%2F");
+        String parentId = slash < 0 ? "" : trimSafSlashes(folderId.substring(0, slash));
+        if (parentId.equals(grantedId)
+                || !parentId.startsWith(grantedId.endsWith("%3A") ? grantedId : grantedId + "%2F")) {
+            return granted;
+        }
+        return granted + "/document/" + parentId + (id.endsWith("%2F") ? "%2F" : "");
+    }
+
+    private static String trimSafSlashes(String id) {
+        return id.replaceAll("(%2F)+$", "");
+    }
+
     public boolean onBackAction() {
         if (AppState.get().isHideReadBook) {
             //IMG.clearMemoryCache();
@@ -1094,20 +1153,14 @@ import java.util.Map;
         if (ExtUtils.isExteralSD(BookCSS.get().dirLastPath)) {
             String path = BookCSS.get().dirLastPath;
             LOG.d("pathBack before", path);
-            if (path.contains("%2F")) {
-                path = path.substring(0, path.lastIndexOf("%2F"));
-            } else {
-                path = path.substring(0, path.lastIndexOf("%3A") + 3);
-            }
-            LOG.d("pathBack after", path);
-
-            if (path.endsWith("%3A")) {
-                displayAnyPath(path);
+            String parent = safParentPath(path);
+            LOG.d("pathBack after", parent);
+            if (parent == null) {
                 return false;
-            } else {
-                displayAnyPath(path);
-                return true;
             }
+            focusListAfterUpdate(0);
+            displayAnyPath(parent);
+            return true;
 
         } else {
             File file = new File(AppState.get().displayPath);
@@ -1123,6 +1176,8 @@ import java.util.Map;
 
             LOG.d("parent", path);
 
+            Integer shown = rememberPos.get(path);
+            focusListAfterUpdate(shown == null ? 0 : shown);
             displayAnyPath(path);
             isRestorePos = true;
             return true;
@@ -1213,7 +1268,12 @@ import java.util.Map;
         scroller.postDelayed(new Runnable() {
 
             @Override public void run() {
-                scroller.fullScroll(HorizontalScrollView.FOCUS_RIGHT);
+                // To the end of the path, as fullScroll did, but leaving the focus where it is:
+                // fullScroll handed it to the last folder of the path, away from the list
+                View row = scroller.getChildAt(0);
+                if (row != null) {
+                    scroller.smoothScrollTo(Math.max(0, row.getWidth() - scroller.getWidth()), 0);
+                }
             }
 
         }, 100);
@@ -1240,7 +1300,7 @@ import java.util.Map;
 
             TextView slash = new TextView(getActivity());
             slash.setText(id);
-            slash.setTextColor(ContextCompat.getColor(requireContext(), R.color.white));
+            slash.setTextColor(pathInk());
             paths.addView(slash);
         } else {
 
@@ -1260,7 +1320,7 @@ import java.util.Map;
                 } else {
                     nameView.setText(name + ":");
                 }
-                nameView.setTextColor(ContextCompat.getColor(requireContext(), R.color.white));
+                nameView.setTextColor(pathInk());
                 nameView.setOnClickListener(new OnClickListener() {
 
                     @Override public void onClick(View v) {
@@ -1273,7 +1333,7 @@ import java.util.Map;
             if (split.length == 0 && Clouds.isCloud(AppState.get().displayPath)) {
                 TextView logout = new TextView(getActivity());
                 logout.setText(TxtUtils.underline(getActivity().getString(R.string.logout)));
-                logout.setTextColor(ContextCompat.getColor(requireContext(), R.color.white));
+                logout.setTextColor(pathInk());
                 logout.setOnClickListener(new OnClickListener() {
 
                     @Override public void onClick(View v) {
@@ -1320,13 +1380,13 @@ import java.util.Map;
                 slash.setText("/");
                 slash.setPadding(Dips.DP_2, 0, Dips.DP_2, 0);
                 slash.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-                slash.setTextColor(ContextCompat.getColor(requireContext(), R.color.white));
+                slash.setTextColor(pathInk());
 
                 TextView item = new TextView(getActivity());
                 item.setText(part);
                 item.setGravity(Gravity.CENTER);
                 item.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-                item.setTextColor(ContextCompat.getColor(requireContext(), R.color.white));
+                item.setTextColor(pathInk());
                 item.setSingleLine();
                 TypedValue outValue = new TypedValue();
                 getContext().getTheme()
@@ -1400,7 +1460,7 @@ import java.util.Map;
                 stub.setText("  " + itemsCount);
             }
             stub.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-            stub.setTextColor(ContextCompat.getColor(requireContext(), R.color.white));
+            stub.setTextColor(pathInk());
             stub.setSingleLine();
             paths.addView(stub);
 
@@ -1409,12 +1469,7 @@ import java.util.Map;
 
         }
 
-        if (AppDB.get()
-                 .isStarFolder(AppState.get().displayPath)) {
-            starIcon.setImageResource(R.drawable.glyphicons_13_heart);
-        } else {
-            starIcon.setImageResource(R.drawable.glyphicons_9_heart_empty);
-        }
+        showStar(starIcon, AppState.get().displayPath);
         TintUtil.setTintImageWithAlpha(starIcon, Color.WHITE);
 
         starIcon.setOnClickListener(new OnClickListener() {
@@ -1437,12 +1492,7 @@ import java.util.Map;
 
         final String ldir = FolderContext.genarateXML(searchAdapter.getItemsList(), AppState.get().displayPath, false)
                                          .toString();
-        if (AppDB.get()
-                 .isStarFolder(ldir)) {
-            starIconDir.setImageResource(R.drawable.glyphicons_13_heart);
-        } else {
-            starIconDir.setImageResource(R.drawable.glyphicons_9_heart_empty);
-        }
+        showStar(starIconDir, ldir);
         TintUtil.setTintImageWithAlpha(starIconDir, openAsBookInk());
 
         starIconDir.setOnClickListener(new OnClickListener() {
@@ -1468,38 +1518,52 @@ import java.util.Map;
 
     }
 
+    /**
+     * The heart of a folder, filled when it is a favourite. The database is asked off the main
+     * thread: busy with a scan, it froze the folder's opening (ANR, 10.2.51).
+     */
+    private static void showStar(final ImageView icon, final String path) {
+        icon.setImageResource(R.drawable.glyphicons_9_heart_empty);
+        icon.setTag(R.id.starIcon, path);
+        AppsConfig.executorService.execute(() -> {
+            if (AppDB.get().isStarFolder(path)) {
+                icon.post(() -> {
+                    // Another folder may have been opened meanwhile
+                    if (path.equals(icon.getTag(R.id.starIcon))) {
+                        icon.setImageResource(R.drawable.glyphicons_13_heart);
+                    }
+                });
+            }
+        });
+    }
+
     private void deleteFolderPopup(Activity a, String path) {
 
         AlertDialogs.showOkDialog(a, getString(R.string.delete_the_directory_all_the_files_in_the_directory_),
                 new Runnable() {
                     @Override public void run() {
-                        if (Clouds.isLibreraSyncRootFolder(path)) {
+                        // A folder of books can take seconds to delete: off the main thread, or
+                        // the app hangs (ANR). The task shows the success or fail toast itself.
+                        new AsyncProgressResultToastTask(a, result -> {
+                            if (isAdded()) {
+                                resetFragment();
+                            }
+                            return false;
+                        }) {
 
-                            new AsyncProgressResultToastTask(a) {
-
-                                @Override protected Boolean doInBackground(Object... objects) {
-                                    try {
+                            @Override protected Boolean doInBackground(Object... objects) {
+                                try {
+                                    if (Clouds.isLibreraSyncRootFolder(path)) {
                                         GFile.deleteRemoteFile(new File(path));
-                                        a.runOnUiThread(() -> {
-                                            final boolean result = ExtUtils.deleteRecursive(new File(path));
-                                            AlertDialogs.showResultToasts(a, result);
-                                            resetFragment();
-                                        });
-                                        //GFile.runSyncService(a);
-                                    } catch (Exception e) {
-                                        LOG.e(e);
-                                        return false;
                                     }
-                                    return true;
+                                    return ExtUtils.deleteRecursive(new File(path));
+                                } catch (Exception e) {
+                                    LOG.e(e);
+                                    return false;
                                 }
+                            }
 
-                            }.execute();
-
-                        } else {
-                            final boolean result = ExtUtils.deleteRecursive(new File(path));
-                            AlertDialogs.showResultToasts(a, result);
-                            resetFragment();
-                        }
+                        }.execute();
 
                     }
                 });

@@ -42,14 +42,16 @@ public class AppsConfig {
     public static final int APP_TRANSPARENCY = 240;
     /**
      * The flavours that are not published on Google Play and are built without Google Play
-     * services: the F-Droid one and the MuPDF-free build of it, fdroidJS.
+     * services: the F-Droid one and the MuPDF-free build of it, fdroidW.
      */
     public static final boolean
             IS_FDROID =
             LibreraBuildConfig.FLAVOR.startsWith("fdroid") || LibreraBuildConfig.FLAVOR.equals("huawei");
+    // MD5 of ANDROID_ID, which differs per signing key: a debug and a release build of one phone
+    // have different IDs. The app logs its own as "DEVICE_ID".
     public static final List<String> testDevices = Arrays.asList(
-            "0E97B0A7D10574E204947584CD0F713C"
-
+            "0E97B0A7D10574E204947584CD0F713C", // Galaxy S23 (SM-S911B), debug
+            "66AEF02485298BAD2DCF9C68C8404EB2"  // Galaxy A13 (SM-A137F), debug
             );
     //setTestDeviceIds
     public static final boolean IS_WRITE_LOGS = IS_FDROID;
@@ -123,11 +125,6 @@ public class AppsConfig {
             return false;
         }
 
-        if (!isGooglePlayServicesAvailable(a)) {
-            //no ads for old android and eink
-            LOG.d("no-ads isGooglePlayServicesAvailable not available");
-            return false;
-        }
         if (Build.VERSION.SDK_INT <= 16 || Dips.isEInk()) {
             LOG.d("no-ads old device or eink");
             //no ads for old android and eink
@@ -140,12 +137,25 @@ public class AppsConfig {
             return false;
         }
 
-        boolean is_pro = isPackageExisted(a, PRO_LIBRERA_READER);
-        LOG.d("isPackageExisted", is_pro);
-        if (is_pro) {
-            return false;
+        return isAdsPossible(a);
+    }
+
+    private static volatile boolean adsPossible;
+    private static volatile long adsPossibleAt;
+
+    /**
+     * Whether Google Play services are there and the Pro version is not. Asked at every page
+     * turned, while the answer changes only as an app is installed: each asks the package manager
+     * over Binder, and on a slow phone that froze the reader (ANR, 10.2.51).
+     */
+    private static boolean isAdsPossible(Context a) {
+        final long now = android.os.SystemClock.elapsedRealtime();
+        if (adsPossibleAt == 0 || now - adsPossibleAt > 30_000) {
+            adsPossible = isGooglePlayServicesAvailable(a) && !isPackageExisted(a, PRO_LIBRERA_READER);
+            adsPossibleAt = now;
+            LOG.d("isAdsPossible", adsPossible);
         }
-        return true;
+        return adsPossible;
     }
 
     public static boolean isGooglePlayServicesAvailable(Context context) {

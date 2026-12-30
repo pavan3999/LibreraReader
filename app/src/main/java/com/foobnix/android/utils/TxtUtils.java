@@ -102,20 +102,6 @@ public class TxtUtils {
         return in.toString();
     }
 
-    //<a> asdfsadf </a>
-    public static String getStringInTag(String string, String tag) {
-        String start = "<" + tag + ">";
-        String end = "</" + tag + ">";
-        int i1 = string.indexOf(start);
-        int i2 = string.indexOf(end);
-
-        if (i1 >= 0 && i2 > i1) {
-            return string.substring(i1 + start.length(), i2);
-        }
-
-        return "";
-    }
-
     public static String trim(String string) {
         if (string == null) {
             return null;
@@ -465,19 +451,85 @@ public class TxtUtils {
         return pageHTML;
     }
 
+    /**
+     * Where {@code words} start in {@code text}, going by the letters alone: what TTS reads has
+     * lost its quotes, has its semicolons turned to full stops and its words cut by hyphens, none
+     * of which the text saved from the page has.
+     *
+     * @return the index in {@code text}, or -1
+     */
+    public static int indexOfLetters(String text, String words) {
+        return indexOfLetters(text, words, 0);
+    }
+
+    /**
+     * The same, for a text that is on the page more than once.
+     *
+     * @param occurrence how many of them to pass over; when there are not that many, the first
+     */
+    public static int indexOfLetters(String text, String words, int occurrence) {
+        if (text == null || words == null) {
+            return -1;
+        }
+        final StringBuilder letters = new StringBuilder(text.length());
+        final int[] index = new int[text.length()];
+        for (int i = 0; i < text.length(); i++) {
+            final char ch = text.charAt(i);
+            if (Character.isLetterOrDigit(ch)) {
+                index[letters.length()] = i;
+                letters.append(Character.toLowerCase(ch));
+            }
+        }
+        final String wanted = lettersOf(words);
+        if (wanted.isEmpty()) {
+            return -1;
+        }
+        int found = letters.indexOf(wanted);
+        final int first = found;
+        for (int i = 0; i < occurrence && found >= 0; i++) {
+            found = letters.indexOf(wanted, found + 1);
+        }
+        if (found < 0) {
+            found = first;
+        }
+        return found < 0 ? -1 : index[found];
+    }
+
+    /** A text as {@link #indexOfLetters} compares it: its letters and digits, in lower case. */
+    public static String lettersOf(String text) {
+        final StringBuilder letters = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            final char ch = text.charAt(i);
+            if (Character.isLetterOrDigit(ch)) {
+                letters.append(Character.toLowerCase(ch));
+            }
+        }
+        return letters.toString();
+    }
+
     public static String replaceHTMLforTTS(String pageHTML) {
+        return replaceHTMLforTTS(pageHTML, false);
+    }
+
+    public static String replaceHTMLforTTS(String pageHTML, boolean pauseAfterParagraph) {
         try {
-            return replaceHTMLforTTSAll(pageHTML);
+            return replaceHTMLforTTSAll(pageHTML, pauseAfterParagraph);
         } catch (Throwable e) {
             return pageHTML;
         }
     }
 
     public static String replaceHTMLforTTSAll(String pageHTML) {
+        return replaceHTMLforTTSAll(pageHTML, false);
+    }
+
+    public static String replaceHTMLforTTSAll(String pageHTML, boolean pauseAfterParagraph) {
         if (pageHTML == null) {
             return "";
         }
         LOG.d("pageHTML [before]", pageHTML);
+        // MuPDF 1.28 writes the hyphen of a word cut at a line end as a soft hyphen (U+00AD)
+        pageHTML = pageHTML.replace("\u00AD", "-");
         if (BookCSS.get().documentStyle == BookCSS.STYLES_ONLY_USER) {
             pageHTML = pageHTML.toLowerCase();
             LOG.d("pageHTML [isAccurateFontSize]", pageHTML);
@@ -505,6 +557,9 @@ public class TxtUtils {
 
         LOG.d("pageHTML [1]", pageHTML);
 
+        if (pauseAfterParagraph) {
+            pageHTML = pageHTML.replace("</p>", TTS_PAUSE);
+        }
         pageHTML = pageHTML.replace("<p>", " ")
                            .replace("</p>", " ");
         pageHTML = pageHTML.replace("&nbsp;", " ")
@@ -1326,6 +1381,10 @@ public class TxtUtils {
 
                 LOG.d("getFooterNote", id);
                 String string = footNotes.get(id);
+                if (TxtUtils.isEmpty(string)) {
+                    // A reference the book writes without brackets, see getNoteLabel
+                    string = footNotes.get(id.substring(1, id.indexOf('#') - 1) + "#" + chapter);
+                }
                 if (TxtUtils.isNotEmpty(string)) {
                     LOG.d("Find note for id", string);
                     string = string.trim()
@@ -1339,6 +1398,20 @@ public class TxtUtils {
         }
 
         return "";
+    }
+
+    private static final Pattern NOTE_LABEL = Pattern.compile("(?:^|[^0-9])([0-9]{1,4})[^\\p{L}0-9]*$");
+
+    /**
+     * The number at the end of a word a link was tapped on, as "[1]", else null: a reference to a
+     * footnote written without brackets stands right after a word, and comes as "word1".
+     */
+    public static String getNoteLabel(String word) {
+        if (word == null) {
+            return null;
+        }
+        final Matcher m = NOTE_LABEL.matcher(word.trim());
+        return m.find() ? "[" + m.group(1) + "]" : null;
     }
 
     public static String getFooterNoteNumber(String input) {
@@ -1556,6 +1629,10 @@ public class TxtUtils {
             }
             if (AppState.get().appTheme == AppState.THEME_DARK_OLED && !AppState.get().isUiTextColor) {
                 color = Color.WHITE;
+            }
+            // Ink's panels are white: the words on them black, never white on white
+            if (AppState.get().appTheme == AppState.THEME_INK) {
+                color = Color.BLACK;
             }
 
             // onCloseApp is a button now, not a line of text, and would stop the loop dead.

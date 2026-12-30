@@ -20,6 +20,11 @@ public class AppSP {
     public int lastBookPageCount = 0;
     public int tempBookPage = 0;
     public volatile int lastBookParagraph = 0;
+    // The words reading started from on the page lastBookParagraph counts on: the paragraphs are
+    // counted from there, so play after pause starts at the same place only from the same words
+    public String lastBookParagraphAnchor;
+    public int lastBookParagraphAnchorOccurrence = 0;
+    public int lastBookParagraphAnchorPage = -1;
     public String lastBookTitle;
     public int lastBookWidth = 0;
     public int lastBookHeight = 0;
@@ -30,7 +35,7 @@ public class AppSP {
     public boolean isFirstTimeHorizontal = true;
 
     public int readingMode = AppState.READING_MODE_BOOK;
-    // the scroll, book or musician mode in use before LibreraX was chosen, see LibreraX.view
+    // the view handed to LibreraX when readingMode is not one, see LibreraX.view
     public int libreraXView = AppState.READING_MODE_BOOK;
     public long syncTime;
     public int syncTimeStatus;
@@ -41,7 +46,6 @@ public class AppSP {
     public boolean isDoubleCoverAlone = false;
     public boolean isCrop = false;
     public boolean isCropSymetry = false;
-    public boolean isSmartReflow = false;
     public boolean isEnableSync;
     public String syncRootID;
 
@@ -107,6 +111,10 @@ public class AppSP {
 
     public void load(Context c) {
         Objects.loadFromSp(instance, sp);
+        // LibreraX is opened for one book at a time now; a stored one goes back to the view it replaced
+        if (instance.readingMode == AppState.READING_MODE_LIBRERAX) {
+            instance.readingMode = instance.libreraXView;
+        }
     }
 
     public void save() {

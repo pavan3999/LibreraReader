@@ -6,6 +6,7 @@ import com.foobnix.LibreraApp;
 
 import org.librera.JSONArray;
 import org.librera.JSONException;
+import org.librera.JSONTokener;
 import org.librera.LinkedJSONObject;
 
 import java.io.BufferedInputStream;
@@ -55,17 +56,18 @@ public class IO {
         writer.execute(() -> writeObjSync(file, o));
     }
 
-    public static void writeObjSync(File file, Object o) {
+    /** Whether the file now holds it: a failed write leaves the old content in place. */
+    public static boolean writeObjSync(File file, Object o) {
         LOG.d("writeObjAsync", file.getPath());
         if (o instanceof LinkedJSONObject || o instanceof JSONArray) {
             LOG.d("writeObjAsync", "LinkedJSONObject");
-            IO.writeString(file, o.toString());
+            return IO.writeString(file, o.toString());
         } else if (o instanceof String) {
             LOG.d("writeObjAsync", "String");
-            IO.writeString(file, (String) o);
+            return IO.writeString(file, (String) o);
         } else {
             //LOG.d("writeObjAsync", "Class", o.getClass().getName());
-            IO.writeString(file, Objects.toJSONString(o));
+            return IO.writeString(file, Objects.toJSONString(o));
         }
     }
 
@@ -77,7 +79,10 @@ public class IO {
                 return;
             }
 
-            Objects.loadFromJson(o, readString(file));
+            // Read as the other profile files are: a settings file cut short keeps every setting
+            // still readable in it, and a copy of itself, instead of every setting going back to
+            // its default and being saved that way at the next change.
+            Objects.loadFromJson(o, readJsonObject(file));
 
         } catch (Exception e) {
             LOG.e(e);
@@ -85,20 +90,165 @@ public class IO {
 
     }
 
+    /**
+     * What a profile file that cannot be read whole is copied to, beside it: the file's name, this,
+     * and the time the file was last changed.
+     */
+    public static final String DAMAGED_SUFFIX = ".damaged-";
 
+    /**
+     * The object in the file; for one that cannot be read whole, every entry before the damage.
+     *
+     * A file that could not be read whole - cut short by an interrupted copy or sync, say - used
+     * to read as empty, and every save reads the file, puts its one change and writes it back: the
+     * progress file was left with the one book just read, every other book's position gone, and
+     * nothing kept of what was there. Bookmarks, annotations, tags and settings went the same way.
+     * Now the damaged file is first copied beside itself, and the entries that are still whole are
+     * read as they are. An entry cut short is left out rather than guessed at - a number cut in
+     * two still reads as a number - and stays in the copy.
+     */
     public static LinkedJSONObject readJsonObject(File file) {
 
         final String s = readString(file);
-        if (TxtUtils.isEmpty(s)) {
+        if (isBlank(s)) {
             return new LinkedJSONObject();
         }
 
         try {
             return new LinkedJSONObject(s);
         } catch (JSONException e) {
-            return new LinkedJSONObject();
+            LOG.e(e, "readJsonObject damaged", file);
+            keepDamaged(file, s);
+            final LinkedJSONObject whole = wholeEntries(s);
+            LOG.d("readJsonObject recovered", file, whole.length());
+            return whole;
         }
 
+    }
+
+    /** As {@link #readJsonObject}, for the files that hold a list: favorites, recent, excluded. */
+    public static JSONArray readJsonArray(File file) {
+
+        final String s = readString(file);
+        if (isBlank(s)) {
+            return new JSONArray();
+        }
+
+        try {
+            return new JSONArray(s);
+        } catch (JSONException e) {
+            LOG.e(e, "readJsonArray damaged", file);
+            keepDamaged(file, s);
+            final JSONArray whole = wholeItems(s);
+            LOG.d("readJsonArray recovered", file, whole.length());
+            return whole;
+        }
+    }
+
+    /**
+     * Nothing written yet. Not a file of zero bytes, though, which is what a file being written
+     * when the power went often is left as: trimmed, it looked empty too, and was never kept.
+     */
+    private static boolean isBlank(String s) {
+        return TxtUtils.isEmpty(s) && s.indexOf('\u0000') < 0;
+    }
+
+    /**
+     * Whether the value that comes next ends in a mark of its own: an object, a list or a quoted
+     * text that could be read is whole, even with nothing after it. A number or a word cut short
+     * reads as one too, so it is whole only once what follows it is read.
+     */
+    private static boolean hasClosingMark(JSONTokener x) throws JSONException {
+        final char c = x.nextClean();
+        x.back();
+        return c == '{' || c == '[' || c == '"' || c == '\'';
+    }
+
+    /** Each key and value read in turn, up to the first that is not whole. */
+    static LinkedJSONObject wholeEntries(String s) {
+        final LinkedJSONObject res = new LinkedJSONObject();
+        try {
+            final JSONTokener x = new JSONTokener(s);
+            if (x.nextClean() != '{') {
+                return res;
+            }
+            for (; ; ) {
+                char c = x.nextClean();
+                if (c != '"' && c != '\'') {
+                    return res;
+                }
+                final String key = x.nextString(c);
+                if (x.nextClean() != ':') {
+                    return res;
+                }
+                final boolean closed = hasClosingMark(x);
+                final Object value = x.nextValue();
+                c = x.nextClean();
+                final boolean last = c != ',';
+                if (last && c != '}' && !closed) {
+                    return res;
+                }
+                if (value != null && !res.has(key)) {
+                    res.put(key, value);
+                }
+                if (last) {
+                    return res;
+                }
+            }
+        } catch (Exception e) {
+            return res;
+        }
+    }
+
+    /** Each item read in turn, up to the first that is not whole. */
+    static JSONArray wholeItems(String s) {
+        final JSONArray res = new JSONArray();
+        try {
+            final JSONTokener x = new JSONTokener(s);
+            if (x.nextClean() != '[') {
+                return res;
+            }
+            if (x.nextClean() == ']') {
+                return res;
+            }
+            x.back();
+            for (; ; ) {
+                final boolean closed = hasClosingMark(x);
+                final Object value = x.nextValue();
+                final char c = x.nextClean();
+                final boolean last = c != ',';
+                if (last && c != ']' && !closed) {
+                    return res;
+                }
+                res.put(value);
+                if (last) {
+                    return res;
+                }
+            }
+        } catch (Exception e) {
+            return res;
+        }
+    }
+
+    /**
+     * A copy of a damaged file, beside it, named by when the file was last changed: read again
+     * and again until the next save, the same damage is copied once, and a later one is not
+     * written over an earlier copy.
+     */
+    private static void keepDamaged(File file, String content) {
+        try {
+            final File copy = new File(file.getParentFile(), file.getName() + DAMAGED_SUFFIX + file.lastModified());
+            if (copy.exists()) {
+                return;
+            }
+            if (!copyFile(file, copy)) {
+                // Not readable as bytes any more for some reason: what was read is still worth keeping.
+                writeString(copy, content);
+            }
+            LOG.d("lib-IO", "damaged file kept", copy);
+        } catch (Exception e) {
+            LOG.e(e);
+        }
     }
 
     /**
@@ -185,13 +335,24 @@ public class IO {
     }
 
     public static boolean writeString(File file, String string) {
+        if (string == null) {
+            string = "";
+        }
+        synchronized (getLock(file)) {
+            if (!writeBytes(file, string.getBytes())) {
+                return false;
+            }
+            cached = new Cached(file, string);
+            return true;
+        }
+    }
+
+    /** Puts the bytes in the file, all of them or, when that fails, none. */
+    public static boolean writeBytes(File file, byte[] bytes) {
 
         synchronized (getLock(file)) {
 
             try {
-                if (string == null) {
-                    string = "";
-                }
                 LOG.d("lib-IO", "write file", file);
                 new File(file.getParent()).mkdirs();
 
@@ -203,7 +364,7 @@ public class IO {
                 final File tmp = new File(file.getPath() + ".tmp");
                 OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp));
                 try {
-                    out.write(string.getBytes());
+                    out.write(bytes);
                     out.flush();
                 } finally {
                     out.close();
@@ -213,20 +374,43 @@ public class IO {
                     tmp.delete();
                     OutputStream direct = new BufferedOutputStream(new FileOutputStream(file));
                     try {
-                        direct.write(string.getBytes());
+                        direct.write(bytes);
                         direct.flush();
                     } finally {
                         direct.close();
                     }
                 }
 
-                cached = new Cached(file, string);
+                // Sync finds what changed by this time, and shared storage can go on reporting the
+                // one before after a file is put in place: the change would then never leave the
+                // device, while the file itself reads as new.
+                file.setLastModified(System.currentTimeMillis());
+
+                // What was read of it before may be told apart by nothing: the same length, written
+                // within the same second
+                cached = null;
 
             } catch (Exception e) {
                 LOG.e(e);
                 return false;
             }
             return true;
+        }
+    }
+
+    /** Whether two files hold the same bytes. */
+    public static boolean sameContent(File a, File b) throws IOException {
+        if (a.length() != b.length()) {
+            return false;
+        }
+        try (InputStream in1 = new BufferedInputStream(new FileInputStream(a), 64 * 1024);
+             InputStream in2 = new BufferedInputStream(new FileInputStream(b), 64 * 1024)) {
+            for (int c = in1.read(); c >= 0; c = in1.read()) {
+                if (c != in2.read()) {
+                    return false;
+                }
+            }
+            return in2.read() < 0;
         }
     }
 

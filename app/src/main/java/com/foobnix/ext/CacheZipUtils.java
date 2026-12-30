@@ -12,6 +12,7 @@ import com.foobnix.android.utils.LOG;
 import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.mobi.parser.IOUtils;
 import com.foobnix.pdf.info.ExtUtils;
+import com.foobnix.pdf.info.model.BookCSS;
 import com.foobnix.pdf.info.wrapper.MagicHelper;
 import com.foobnix.sys.ArchiveEntry;
 import com.foobnix.sys.ZipArchiveInputStream;
@@ -49,10 +50,14 @@ public class CacheZipUtils {
     public static File CACHE_TEMP;
     public static File ATTACHMENTS_CACHE_DIR;
     public static File CACHE_SAF_BOOKS;
-    static Pair<Boolean, String> cacheRes;
-    static String cacheFile;
+    /** The last file asked about and its answer, as one value: the library scan asks from several threads. */
+    private static volatile Pair<String, Pair<Boolean, String>> singleEntryCache;
+
+    /** To ask the system for the app's own folder again, see {@link #createAllCacheDirs()}. */
+    private static Context appContext;
 
     public static void init(Context c) {
+        appContext = c.getApplicationContext() != null ? c.getApplicationContext() : c;
         File externalCacheDir = c.getExternalCacheDir();
         if (externalCacheDir == null) {
             externalCacheDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
@@ -70,7 +75,21 @@ public class CacheZipUtils {
         CacheDir.createCacheDirs();
     }
 
+    /**
+     * Checks the cache folders and makes again the ones that are gone. They can go while the app
+     * runs: a file manager or a cleaner deletes the app's folder in Android/data, and then a book
+     * could not be converted nor its page counts saved, and it opened with no pages until the app
+     * was restarted. The app may not make that folder itself - mkdirs fails there on Android 11 and
+     * later, only the system makes it - but asking where it is makes the system create it again.
+     */
     public static void createAllCacheDirs() {
+        final File root = CacheDir.parent;
+        if (root != null && !root.isDirectory() && appContext != null) {
+            // The whole folder of the app went: the files folder beside the cache too
+            final File cache = appContext.getExternalCacheDir();
+            final File files = appContext.getExternalFilesDir(null);
+            LOG.d("CacheZipUtils", "the app's folder was gone, made again", cache, files, root.isDirectory());
+        }
         if (!CACHE_BOOK_DIR.exists()) {
             CACHE_BOOK_DIR.mkdirs();
         }
@@ -278,10 +297,10 @@ public class CacheZipUtils {
         }
     }
 
-    public static void savaJavaCache(Object object, File file) {
+    public static void savaJavaCache(Object object, File file, int pageCount) {
         try {
             LOG.d("JavaCache save", object, file.getName());
-            FileOutputStream fos = new FileOutputStream(new File(CACHE_TEMP, makeKey(file)));
+            FileOutputStream fos = new FileOutputStream(new File(CACHE_TEMP, makeKey(file, pageCount)));
             ObjectOutputStream oos = new ObjectOutputStream(fos);
             oos.writeObject(object);
             oos.flush();
@@ -301,10 +320,10 @@ public class CacheZipUtils {
         }
     }
 
-    public static Object loadJavaCache(File file1) {
+    public static Object loadJavaCache(File file1, int pageCount) {
         try {
 
-            File file = new File(CACHE_TEMP, makeKey(file1));
+            File file = new File(CACHE_TEMP, makeKey(file1, pageCount));
             LOG.d("JavaCache load exist", file.isFile(), file);
             if (!file.isFile()) {
                 return null;
@@ -341,11 +360,18 @@ public class CacheZipUtils {
         }
     }
 
-    private static String makeKey(File file) {
+    /**
+     * The saved contents hold resolved page numbers, so the key has to change with the layout. The
+     * settings alone do not say that: a new build's stylesheet or another page size moves the
+     * pages under the same settings, and the contents then open the wrong page.
+     */
+    private static String makeKey(File file, int pageCount) {
         if (file == null) {
             return "no-file-outline";
         }
-        return "" + MagicHelper.hash() + file.lastModified() + file.getName() + "-outline";
+        // v2: sections placed on their own pages (OutlineHelper.placeSectionsInFile)
+        return "v2-" + MagicHelper.hash() + pageCount + BookCSS.get().toCssString(file.getPath()).hashCode()
+                + file.lastModified() + file.getName() + "-outline";
     }
 
 
@@ -408,13 +434,13 @@ public class CacheZipUtils {
     }
 
     public static Pair<Boolean, String> isSingleAndSupportEntry(String file) {
-        if (file.equals(cacheFile)) {
+        final Pair<String, Pair<Boolean, String>> cached = singleEntryCache;
+        if (cached != null && file.equals(cached.first)) {
             LOG.d("isSingleAndSupportEntry-cache", file);
-            return cacheRes;
+            return cached.second;
         }
         final Pair<Boolean, String> res = isSingleAndSupportEntryInner(file);
-        cacheFile = file;
-        cacheRes = res;
+        singleEntryCache = new Pair<>(file, res);
         return res;
     }
 
@@ -471,8 +497,45 @@ public class CacheZipUtils {
         if (!ExtUtils.isZip(path)) {
             return new UnZipRes(path, path, null);
         }
-
         folder.removeCacheContent();
+        return extractInto(path, folder.getDir(), salt);
+    }
+
+    /**
+     * Unpacks the book in the archive into a folder of the caller's own, emptied first: the
+     * library scan unpacks in several threads, each into its own folder, without the shared lock.
+     */
+    public static UnZipRes extracIfNeed(String path, File dir) {
+        if (!ExtUtils.isZip(path)) {
+            return new UnZipRes(path, path, null);
+        }
+        dir.mkdirs();
+        removeFiles(dir.listFiles());
+        return extractInto(path, dir, -1);
+    }
+
+    private static final java.util.concurrent.atomic.AtomicLong workDirs = new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * A folder for one caller to unpack one archive into, with {@link #extracIfNeed(String, File)},
+     * and to remove with {@link #removeWorkDir(File)} when done with the book. Unpacked into the
+     * shared ZipApp, each extraction empties it first, so a book could be swapped for another one
+     * while it was still being read; a caller that holds the shared lock instead holds up every
+     * other reader of an archive, the main thread among them.
+     */
+    public static File newWorkDir() {
+        return new File(new File(CacheDir.parent, "ZipWork"), android.os.Process.myPid() + "-" + workDirs.incrementAndGet());
+    }
+
+    public static void removeWorkDir(File dir) {
+        if (dir == null) {
+            return;
+        }
+        removeFiles(dir.listFiles());
+        dir.delete();
+    }
+
+    private static UnZipRes extractInto(String path, File dir, long salt) {
 
         try {
             if (!isSingleAndSupportEntry(path).first) {
@@ -487,7 +550,7 @@ public class CacheZipUtils {
                     if (salt != -1) {
                         name = salt + name;
                     }
-                    File file = new File(TxtUtils.fixFilePath(folder.getDir().getPath()), TxtUtils.fixFileName(name));
+                    File file = new File(TxtUtils.fixFilePath(dir.getPath()), TxtUtils.fixFileName(name));
                     file.getParentFile().mkdirs();
 
                     BufferedOutputStream fileOutputStream = new BufferedOutputStream(new FileOutputStream(file));
@@ -656,7 +719,13 @@ public class CacheZipUtils {
 
     public enum CacheDir {
         ZipApp("ZipApp"), //
-        ZipService("ZipService"); //
+        ZipService("ZipService"), //
+        /**
+         * The book being opened to read, and only that: the reader goes on reading it from here
+         * while it is open. In ZipApp it was emptied under the open book by the next cover,
+         * title or description read out of another archive, and by the library closing.
+         */
+        ZipOpen("ZipOpen"); //
 
         public static File parent;
         private final String type;

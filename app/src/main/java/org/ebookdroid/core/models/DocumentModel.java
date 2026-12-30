@@ -217,7 +217,7 @@ public class DocumentModel extends ListenerProxy {
                     final Page page2 =
                             new Page(base, new PageIndex(docIndex, viewIndex++), PageType.RIGHT_PAGE, infos[docIndex]);
 
-                    if (AppState.get().isCutRTL) {
+                    if (AppSP.get().isRTL) {
                         list.add(page2);
                         list.add(page1);
                     } else {
@@ -246,6 +246,8 @@ public class DocumentModel extends ListenerProxy {
         try {
             FileMeta meta = AppDB.get()
                                  .load(bs.path);
+            // A reflowable book's estimated pages give way to the pages it is read in, which its
+            // card shows and the library sorts by
             if (meta != null) {
                 meta.setPages(pagesCount);
                 AppDB.get()

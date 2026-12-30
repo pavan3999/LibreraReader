@@ -159,6 +159,20 @@
 
             </LinearLayout>
 
+            <!-- Points the apps being replaced to Librera Reader and LibreraX, see
+                 PrefFragment2.showUpdateNotice. -->
+            <TextView
+                android:id="@+id/updateToNewApp"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:paddingLeft="12dip"
+                android:paddingRight="12dip"
+                android:paddingBottom="6dip"
+                android:text="@string/update_to_new_app"
+                android:textSize="13sp"
+                android:visibility="gone" />
+
             <!-- Restoring the defaults is done from the profiles dialog the cogwheel opens,
                  beside the profiles it applies to. -->
 
@@ -188,9 +202,8 @@
                 android:layout_marginLeft="5dip"
                 android:orientation="vertical" />
 
-            <!-- The two ways a folder gets into the library, and under them the library rebuilt
-                 from the folders now listed - the cards and the button the library folders dialog
-                 has, so the two read as one thing. -->
+            <!-- The two ways a folder gets into the library - the same buttons the library
+                 folders dialog has - and under them the library rebuilt from the folders listed. -->
             <include
                 layout="@layout/library_folders_add"
                 android:layout_width="match_parent"
@@ -199,30 +212,39 @@
                 android:layout_marginTop="8dp"
                 android:layout_marginRight="8dp" />
 
-            <!-- Filled in the theme colour by the panel, as the dialog fills its own. -->
-            <TextView
-                android:id="@+id/onUpdateLibrary"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_gravity="center_horizontal"
+            <!-- Drawn as Library Settings is: the mark beside it is folded into the ringed button. -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 android:layout_marginBottom="10dp"
-                android:fontFamily="sans-serif-medium"
-                android:gravity="center"
-                android:minWidth="120dp"
-                android:paddingLeft="24dp"
-                android:paddingRight="24dp"
-                android:text="@string/update_library"
-                android:textColor="@color/white"
-                android:textSize="14sp" />
+                android:gravity="center">
 
-            <View
-                android:tag="with_tint1"
-                android:layout_width="match_parent"
-                android:layout_height="2dp"
-                android:layout_marginTop="1dip"
-                android:layout_marginBottom="1dip"
-                android:background="@color/lt_grey_alpha" />
+                <ImageView
+                    android:layout_width="@dimen/wh_button"
+                    android:layout_height="@dimen/wh_button"
+                    android:layout_weight="0"
+                    android:padding="4dip"
+                    android:src="@drawable/glyphicons_761_sync"
+                    app:tint="@color/tint_gray" />
+
+                <TextView
+                    android:id="@+id/onUpdateLibrary"
+                    style="@style/textLink"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/update_library" />
+
+                <!-- Shown while sync is on. -->
+                <TextView
+                    android:id="@+id/onSyncLibrary"
+                    style="@style/textLink"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="8dp"
+                    android:text="@string/sync"
+                    android:visibility="gone" />
+            </LinearLayout>
 
 
             <LinearLayout
@@ -267,7 +289,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:minWidth="110dp"
-                    android:text="MOBI/AZW"
+                    android:text="MOBI/AZW/LIT"
                     android:textSize="11sp" />
 
                 <CheckBox
@@ -343,7 +365,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:minWidth="110dp"
-                    android:text="HTML/TXT"
+                    android:text="HTML/TXT/CHM"
                     android:textSize="11sp" />
 
 
@@ -599,52 +621,6 @@
             </LinearLayout>
 
             <LinearLayout
-                android:id="@+id/pdfEngineRow"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginLeft="5dip"
-                android:gravity="center_vertical">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_weight="1"
-                    android:layout_height="wrap_content"
-                    android:text="@string/pdf_engine"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/pdfEngine"
-                    style="@style/textLinkDropdown"
-                    android:layout_width="@dimen/pref_value_width"
-                    android:layout_height="wrap_content"
-                    android:minWidth="100dip"
-                    android:text="MuPDF" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:id="@+id/epubEngineRow"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginLeft="5dip"
-                android:gravity="center_vertical">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_weight="1"
-                    android:layout_height="wrap_content"
-                    android:text="@string/epub_engine"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/epubEngine"
-                    style="@style/textLinkDropdown"
-                    android:layout_width="@dimen/pref_value_width"
-                    android:layout_height="wrap_content"
-                    android:minWidth="100dip"
-                    android:text="MuPDF" />
-            </LinearLayout>
-
-            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginLeft="5dip"
@@ -769,6 +745,52 @@
                         android:layout_marginLeft="5dip"
                         android:text="Book Text and Background colors" />
                 </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/pdfEngineRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="5dip"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="wrap_content"
+                    android:text="@string/pdf_engine"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/pdfEngine"
+                    style="@style/textLinkDropdown"
+                    android:layout_width="@dimen/pref_value_width"
+                    android:layout_height="wrap_content"
+                    android:minWidth="100dip"
+                    android:text="MuPDF" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/epubEngineRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="5dip"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="wrap_content"
+                    android:text="@string/epub_engine"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/epubEngine"
+                    style="@style/textLinkDropdown"
+                    android:layout_width="@dimen/pref_value_width"
+                    android:layout_height="wrap_content"
+                    android:minWidth="100dip"
+                    android:text="MuPDF" />
             </LinearLayout>
 
             <View
@@ -1768,10 +1790,9 @@
 
                     <TextView
                         android:id="@+id/syncInfo2"
-                        android:layout_width="0dp"
+                        style="@style/textLink"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:padding="4dip"
                         android:text="ivan@gmail.com" />
 
                     <ProgressBar
@@ -1784,7 +1805,7 @@
                         android:visibility="gone" />
                 </LinearLayout>
 
-                <!-- Starts a sync by hand; shown only while an account is signed in. -->
+                <!-- Starts a sync by hand; signed out, it signs in. -->
                 <TextView
                     android:id="@+id/syncNow"
                     style="@style/textLink"
@@ -1830,6 +1851,9 @@
             <TextView
                 android:id="@+id/section6"
                 style="@style/textSectionTitle"
+                android:ellipsize="end"
+                android:maxLines="2"
+                android:singleLine="false"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dip"
@@ -2063,6 +2087,25 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="https://librera.app/librera-reader/" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:layout_width="100dip"
+                    android:layout_height="wrap_content"
+                    android:paddingLeft="5dip"
+                    android:text="@string/changelog" />
+
+                <TextView
+                    android:id="@+id/openChangelog"
+                    style="@style/textLink"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="https://librera.app/librera-reader/changelog/" />
             </LinearLayout>
 
             <LinearLayout

@@ -1,6 +1,7 @@
 package org.ebookdroid.droids;
 
 import com.foobnix.android.utils.LOG;
+import com.foobnix.hypen.HypenUtils;
 import com.foobnix.ext.CacheZipUtils;
 import com.foobnix.ext.EpubExtractor;
 import com.foobnix.model.AppSP;
@@ -24,6 +25,9 @@ public class
 EpubContext extends PdfContext {
 
     private static final String TAG = "EpubContext";
+    /** Raised whenever what EpubExtractor writes changes, so cached conversions are redone. */
+    private static final int CONVERTER_VERSION = 2;
+
     File cacheFile;
 
     /**
@@ -45,9 +49,10 @@ EpubContext extends PdfContext {
                 BookCSS.get().isAutoHypens +
                 AppState.get().isBionicMode +
                 AppSP.get().hypenLang +
+                HypenUtils.PATTERNS_VERSION +
                 AppState.get().textReplacementHash +
                 BookCSS.get().isEnableBBCode +
-                AppState.get().isExperimental)
+                CONVERTER_VERSION)
                 .hashCode() + ".epub");
         return cacheFile;
     }

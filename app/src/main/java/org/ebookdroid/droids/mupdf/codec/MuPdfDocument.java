@@ -13,6 +13,7 @@ import com.foobnix.pdf.info.model.BookCSS;
 import com.foobnix.sys.TempHolder;
 
 import org.ebookdroid.BookType;
+import org.ebookdroid.core.codec.AbstractCodecContext;
 import org.ebookdroid.core.codec.AbstractCodecDocument;
 import org.ebookdroid.core.codec.CodecPage;
 import org.ebookdroid.core.codec.CodecPageInfo;
@@ -97,7 +98,18 @@ public class MuPdfDocument extends AbstractCodecDocument {
 
     private native static String setMetaData(long docHandle, final String key, String value);
 
-    private static long openFile(final int format, String fname, final String pwd, String css) {
+    private static long openFile(final int format, String fname, String pwd, String css) {
+        // The native open reads every string, and a null one aborts the whole app (CheckJNI):
+        // a book without a file is a book that cannot be opened, said here instead
+        if (fname == null) {
+            throw new IllegalArgumentException("MuPDF has no file to open");
+        }
+        if (pwd == null) {
+            pwd = "";
+        }
+        if (css == null) {
+            css = "";
+        }
         if (!Engines.IS_MUPDF) {
             // A flavour built without MuPDF, reached through a format whose context has no other
             // engine to offer - see Engines. The reader reports the file as one it cannot open,
@@ -114,8 +126,13 @@ public class MuPdfDocument extends AbstractCodecDocument {
 
             LOG.d("accel cache1", fname);
             // MuPDF checks a saved layout against the page size, the font size and the CSS, but
-            // knows nothing of Librera's image scaling, so that goes into the name
-            String accel = new EpubContext().getCacheFileName(fname + isImageScale)
+            // knows nothing of Librera's image scaling, so that goes into the name. Nor does it
+            // check the book itself: a converted book is written to the same file every time -
+            // every GitBook SUMMARY.md becomes md.epub - and took the page counts of the one
+            // opened before it, a page that was not there among them. The file's size and time
+            // tell one book from the next.
+            String accel = new EpubContext().getCacheFileName(fname + isImageScale
+                                                    + "_" + AbstractCodecContext.getFileNameSalt(fname))
                                             .getPath() + "+accel";
             accel = accel.replace(CacheZipUtils.CACHE_BOOK_DIR.getPath(), CacheZipUtils.CACHE_TEMP.getPath());
             LOG.d("accel cache2", accel, new File(accel).exists());
@@ -258,18 +275,8 @@ public class MuPdfDocument extends AbstractCodecDocument {
     // the bookmark text is only a hint, on the ui thread it is skipped while a page is rendered
     // (a heavy page holds the lock for seconds, waiting for it froze the ui: ANR)
     private static boolean lockBookmark() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            TempHolder.lock.lock();
-            return true;
-        }
-        try {
-            return TempHolder.lock.tryLock(BOOKMARK_UI_LOCK_MS, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            return false;
-        }
+        return TempHolder.lockForHint();
     }
-
-    private static final long BOOKMARK_UI_LOCK_MS = 200;
 
     @Override public String getBookmarkText(int page) {
         if (!lockBookmark()) {
@@ -289,12 +296,16 @@ public class MuPdfDocument extends AbstractCodecDocument {
     }
 
     @Override public int findBookmarkPage(int page, String text, String pageText) {
+        return findBookmarkPage(page, text, pageText, 10);
+    }
+
+    @Override public int findBookmarkPage(int page, String text, String pageText, int range) {
         if (!lockBookmark()) {
             LOG.d("findBookmarkPage skip, the document is busy");
             return -1;
         }
         try {
-            return isRecycled() || !hasBookmarkNatives ? -1 : findBookmarkPageInternal(documentHandle, page, text, pageText, 10);
+            return isRecycled() || !hasBookmarkNatives ? -1 : findBookmarkPageInternal(documentHandle, page, text, pageText, range);
         } catch (UnsatisfiedLinkError e) {
             hasBookmarkNatives = false;
             LOG.e(e);
@@ -350,7 +361,24 @@ public class MuPdfDocument extends AbstractCodecDocument {
         }
     }
 
+    /**
+     * Stops what the document is doing - a page being opened, drawn or read - from any thread,
+     * without waiting for the lock that work holds. A page stopped while it opened has nothing
+     * to draw. One image being decoded is not stopped part way.
+     */
+    @Override public void abort() {
+        final long handle = documentHandle;
+        if (handle != 0 && !isRecycled()) {
+            abortInternal(handle);
+        }
+    }
+
+    private static native void abortInternal(long handle);
+
     @Override protected void freeDocument() {
+        // A page still being opened or drawn would hold the lock for as long as it takes:
+        // stopped first, the book closes at once
+        abort();
         TempHolder.lock.lock();
         try {
             pageCountCache = null;
@@ -420,6 +448,7 @@ public class MuPdfDocument extends AbstractCodecDocument {
     private native boolean hasChangesInternal(long handle);
 
     boolean isHasChanges = false;
+    volatile boolean edited = false;
 
     @Override public boolean hasChanges() {
 
@@ -427,7 +456,9 @@ public class MuPdfDocument extends AbstractCodecDocument {
             LOG.d("hasChanges cache");
             return true;
         }
-        TempHolder.lock.lock();
+        if (!TempHolder.lockForHint()) {
+            return edited;
+        }
         try {
             if (isRecycled()) {
                 return false;
@@ -449,6 +480,9 @@ public class MuPdfDocument extends AbstractCodecDocument {
                 return;
             }
             saveInternal(documentHandle, path);
+            // Asked again from the document: the book stays open after a save to send it
+            isHasChanges = false;
+            edited = false;
             LOG.d("Save Annotations saveInternal 2");
         } finally {
             TempHolder.lock.unlock();
@@ -466,6 +500,7 @@ public class MuPdfDocument extends AbstractCodecDocument {
                 return;
             }
             deleteAnnotationInternal(documentHandle, pageHandle, index);
+            edited = true;
         } finally {
             TempHolder.lock.unlock();
         }
@@ -473,5 +508,35 @@ public class MuPdfDocument extends AbstractCodecDocument {
     }
 
     private native void deleteAnnotationInternal(long docHandle, long pageHandle, int annot_index);
+
+    @Override public void moveAnnotation(long pageHandle, int index, float dx, float dy) {
+        TempHolder.lock.lock();
+        try {
+            if (isRecycled()) {
+                return;
+            }
+            moveAnnotationInternal(documentHandle, pageHandle, index, dx, dy);
+            edited = true;
+        } finally {
+            TempHolder.lock.unlock();
+        }
+    }
+
+    private native void moveAnnotationInternal(long docHandle, long pageHandle, int annot_index, float dx, float dy);
+
+    @Override public void styleAnnotation(long pageHandle, int index, float[] color, float width) {
+        TempHolder.lock.lock();
+        try {
+            if (isRecycled()) {
+                return;
+            }
+            styleAnnotationInternal(documentHandle, pageHandle, index, color, width);
+            edited = true;
+        } finally {
+            TempHolder.lock.unlock();
+        }
+    }
+
+    private native void styleAnnotationInternal(long docHandle, long pageHandle, int annot_index, float[] color, float width);
 
 }

@@ -1,5 +1,7 @@
 package org.ebookdroid.core;
 
+import android.graphics.Bitmap;
+import android.graphics.Matrix;
 import android.graphics.Bitmap.Config;
 import android.graphics.PixelFormat;
 import android.graphics.PointF;
@@ -9,7 +11,7 @@ import android.util.Pair;
 
 import com.foobnix.android.utils.LOG;
 import com.foobnix.android.utils.ResultResponse;
-import com.foobnix.android.utils.Safe;
+import com.foobnix.android.utils.Views;
 import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.pdf.info.AnnotationsFinder;
 import com.foobnix.pdf.info.AppsConfig;
@@ -138,6 +140,7 @@ public class DecodeServiceBase implements DecodeService {
 
     @Override
     public void open(final String fileName, final String password) {
+        ImageExtractor.awaitClosed();
         ImageExtractor.clearCodeDocument();
         codecDocument = codecContext.openDocument(fileName, password);
         ImageExtractor.init(codecDocument, fileName);
@@ -165,7 +168,7 @@ public class DecodeServiceBase implements DecodeService {
     }
 
     @Override
-    public void addAnnotation(Map<Integer, List<PointF>> points, int color, float width, float alpha, ResultResponse<Pair<Integer, List<Annotation>>> result) {
+    public void addAnnotation(Map<Integer, List<List<PointF>>> points, int color, float width, float alpha, ResultResponse<Pair<Integer, List<Annotation>>> result) {
         final AddAnnotationTask anTask = new AddAnnotationTask(points, color, width, alpha, result);
         executor.addAny(anTask);
     }
@@ -209,6 +212,52 @@ public class DecodeServiceBase implements DecodeService {
     }
 
     @Override
+    public void deleteAnnotations(final int page, final List<Integer> indexes, final ResultResponse<List<Annotation>> response) {
+        executor.addAny(new Task(0) {
+
+            @Override
+            public void run() {
+                // One handle for them all: a page is recycled once the cache is cleared
+                final long pageHandle = getPage(page).getPageHandle();
+                for (final int index : indexes) {
+                    codecDocument.deleteAnnotation(pageHandle, index);
+                }
+                pages.clear();
+                response.onResultRecive(getPage(page).getAnnotations());
+            }
+        });
+    }
+
+    @Override
+    public void moveAnnotation(final long pageHandle, final int page, final int index, final float dx, final float dy,
+                               final ResultResponse<List<Annotation>> response) {
+        executor.addAny(new Task(0) {
+
+            @Override
+            public void run() {
+                codecDocument.moveAnnotation(pageHandle, index, dx, dy);
+                // The pages are opened again, as after an erase: a page draws what it held at open
+                pages.clear();
+                response.onResultRecive(getPage(page).getAnnotations());
+            }
+        });
+    }
+
+    @Override
+    public void styleAnnotation(final long pageHandle, final int page, final int index, final float[] color,
+                                final float width, final ResultResponse<List<Annotation>> response) {
+        executor.addAny(new Task(0) {
+
+            @Override
+            public void run() {
+                codecDocument.styleAnnotation(pageHandle, index, color, width);
+                pages.clear();
+                response.onResultRecive(getPage(page).getAnnotations());
+            }
+        });
+    }
+
+    @Override
     public void searchText(final String text, final Page[] pages, final ResultResponse<Integer> response, final Runnable finish, int firstPage, int lastPage) {
         Thread t = new Thread("@T searchText") {
             @Override
@@ -239,7 +288,7 @@ public class DecodeServiceBase implements DecodeService {
                     if (page.index.docIndex < firstPage) {
                         continue;
                     }
-                    if (page.index.docIndex > lastPage) {
+                    if (page.index.docIndex >= lastPage) {
                         continue;
                     }
 
@@ -252,7 +301,19 @@ public class DecodeServiceBase implements DecodeService {
                         return;
                     }
                     if (page.texts == null) {
-                        final CodecPage page2 = codecDocument.getPage(page.index.docIndex);
+                        final CodecPage page2;
+                        try {
+                            page2 = codecDocument.getPage(page.index.docIndex);
+                        } catch (RuntimeException e) {
+                            // MuPDF could not open the page: out of memory, or the book was
+                            // closed meanwhile. The search goes on, this thread has no other
+                            // catch and took the app down with it (10.2.51)
+                            LOG.e(e);
+                            continue;
+                        }
+                        if (page2 == null) {
+                            continue;
+                        }
                         page.texts = page2.getText();
                         if (!page2.isRecycled()) {
                             executor.addAny(new Task(0) {
@@ -317,7 +378,9 @@ public class DecodeServiceBase implements DecodeService {
                 return;
             }
 
-            croppedPageBounds = checkCropping(task, vuPage);
+            // A turned page is not cropped: the margins are found on the page as it stands
+            final int rotation = Page.rotation();
+            croppedPageBounds = rotation == 0 ? checkCropping(task, vuPage) : null;
             if (executor.isTaskDead(task)) {
                 return;
             }
@@ -328,22 +391,55 @@ public class DecodeServiceBase implements DecodeService {
             // A crop-ON decode that was already in flight when the user turned
             // crop off could otherwise keep rendering the cropped region using a
             // stale node.croppedBounds, so the page never appears to un-crop.
-            final boolean cropping = task.viewState.book != null && task.viewState.book.cp;
+            final boolean cropping = rotation == 0 && task.viewState.book != null && task.viewState.book.cp;
             final RectF actualSliceBounds = (cropping && task.node.croppedBounds != null) ? task.node.croppedBounds : task.node.pageSliceBounds;
 
             // TempHolder.lock.lock();
-            final BitmapRef bitmap = vuPage.renderBitmap(r.width(), r.height(), actualSliceBounds, true);
+            final BitmapRef bitmap = rotation == 0
+                    ? vuPage.renderBitmap(r.width(), r.height(), actualSliceBounds, true)
+                    : renderTurned(vuPage, r.width(), r.height(), actualSliceBounds, rotation);
             // TempHolder.lock.unlock();
 
             if (executor.isTaskDead(task) || task.cropStamp != cropStamp.get()) {
                 BitmapManager.release(bitmap);
                 return;
             }
+            // Sent to the GPU now, in the background, and not by the frame that first draws it:
+            // that frame waited for a tile of 3-14 MB to upload, a stall in a scroll or a zoom
+            if (bitmap != null && bitmap.getBitmap() != null) {
+                bitmap.getBitmap().prepareToDraw();
+            }
             // TempHolder.lock.lock();
-            if (task.node.page.links == null) {
-                task.node.page.links = vuPage.getPageLinks();
-                if (LengthUtils.isNotEmpty(task.node.page.links)) {
+            // Words, links and marks are where they stand on the page as it is: on a turned one
+            // they would be drawn and touched in the wrong place, so it has none, as a turned
+            // page in the paged view has none
+            if (rotation != 0) {
+                if (task.node.page.links == null) {
+                    task.node.page.links = new ArrayList<>();
                 }
+                if (task.node.page.annotations == null) {
+                    task.node.page.annotations = new ArrayList<>();
+                }
+                if (task.node.page.texts == null) {
+                    task.node.page.texts = new TextWord[0][];
+                }
+                if (task.node.page.marks == null) {
+                    task.node.page.marks = new ArrayList<>();
+                }
+            }
+            if (task.node.page.links == null) {
+                List<PageLink> links = vuPage.getPageLinks();
+                if (links == null) {
+                    // The page was closed meanwhile (the document hands one page object to every
+                    // thread, a search closes it): opened anew, or its links would never be read.
+                    // The holder is locked once more by it, and let go of once here: it stays
+                    // locked, as it was, until this decode is done
+                    vuPage = holder.getPage(task.id);
+                    holder.unlock();
+                    links = vuPage.getPageLinks();
+                }
+                // still null: read on the page's next decode
+                task.node.page.links = links;
             }
 
 
@@ -397,6 +493,36 @@ public class DecodeServiceBase implements DecodeService {
             }
 
         }
+    }
+
+    /**
+     * A slice of the page turned clockwise by {@code rotation}: the matching slice of the page as
+     * it stands, drawn as high as the turned one is wide where it lies on its side, then turned.
+     */
+    static BitmapRef renderTurned(final CodecPage vuPage, final int width, final int height, final RectF slice,
+                                  final int rotation) {
+        final RectF src;
+        final boolean sideways = rotation == 90 || rotation == 270;
+        if (rotation == 90) {
+            // A point x,y of the page shows at 1-y,x
+            src = new RectF(slice.top, 1 - slice.right, slice.bottom, 1 - slice.left);
+        } else if (rotation == 180) {
+            src = new RectF(1 - slice.right, 1 - slice.bottom, 1 - slice.left, 1 - slice.top);
+        } else {
+            // 270: a point x,y of the page shows at y,1-x
+            src = new RectF(1 - slice.bottom, slice.left, 1 - slice.top, slice.right);
+        }
+        final int w = sideways ? height : width;
+        final int h = sideways ? width : height;
+        final BitmapRef upright = vuPage.renderBitmap(w, h, src, true);
+        if (upright == null || upright.getBitmap() == null) {
+            return upright;
+        }
+        final Matrix m = new Matrix();
+        m.postRotate(rotation);
+        final Bitmap turned = Bitmap.createBitmap(upright.getBitmap(), 0, 0, w, h, m, true);
+        BitmapManager.release(upright);
+        return new BitmapRef(turned, 0L);
     }
 
     RectF checkCropping(final DecodeTask task, final CodecPage vuPage) {
@@ -645,6 +771,19 @@ public class DecodeServiceBase implements DecodeService {
     }
 
     @Override
+    public void releasePages() {
+        try {
+            // A copy: the map belongs to the decoding thread. A page it is using stays locked and
+            // is passed over, and a page released stays in the map until that thread drops it.
+            for (final CodecPageHolder holder : new ArrayList<CodecPageHolder>(pages.values())) {
+                holder.recycle(-1, false);
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+    }
+
+    @Override
     public void shutdown() {
         try {
             executor.run.set(false);
@@ -842,7 +981,7 @@ public class DecodeServiceBase implements DecodeService {
                 }
 
                 // tasks.add(new ShutdownTask());
-                shutdownInner();
+                ImageExtractor.closeInBackground(this::shutdownInner);
 
                 synchronized (run) {
                     run.notifyAll();
@@ -856,7 +995,7 @@ public class DecodeServiceBase implements DecodeService {
 
 
         public void shutdown() {
-            Safe.run(new Runnable() {
+            Views.handler.post(new Runnable() {
 
                 @Override
                 public void run() {
@@ -953,13 +1092,13 @@ public class DecodeServiceBase implements DecodeService {
 
     class AddAnnotationTask extends Task {
 
-        private Map<Integer, List<PointF>> points;
+        private Map<Integer, List<List<PointF>>> points;
         private int color;
         private ResultResponse<Pair<Integer, List<Annotation>>> onResult;
         private float width;
         private float alpha;
 
-        public AddAnnotationTask(Map<Integer, List<PointF>> points, int color, float width, float alpha, ResultResponse<Pair<Integer, List<Annotation>>> result) {
+        public AddAnnotationTask(Map<Integer, List<List<PointF>>> points, int color, float width, float alpha, ResultResponse<Pair<Integer, List<Annotation>>> result) {
             super(1);
             this.points = points;
             this.width = width;
@@ -972,17 +1111,24 @@ public class DecodeServiceBase implements DecodeService {
         @Override
         public void run() {
             Set<Integer> keySet = points.keySet();
+            // Every page of the stroke is written before any is shown again: a page shown in
+            // between - a figure over two pages is written page by page - can be rendered from
+            // the page it was being written through, and so never shows its part
             for (int docIndex : keySet) {
-                List<PointF> good = points.get(docIndex);
-                if (good == null) {
+                List<List<PointF>> good = points.get(docIndex);
+                if (good == null || good.isEmpty()) {
                     continue;
                 }
-                PointF[][] path = new PointF[1][good.size()];
-                path[0] = good.toArray(new PointF[good.size()]);
+                // Each piece of the stroke on the page is a line of the one ink annotation
+                PointF[][] path = new PointF[good.size()][];
+                for (int i = 0; i < good.size(); i++) {
+                    path[i] = good.get(i).toArray(new PointF[0]);
+                }
 
                 updateAnnotation(docIndex, Colors.toMupdfColor(color), path, width, alpha);
-                pages.clear();
-
+            }
+            pages.clear();
+            for (int docIndex : keySet) {
                 onResult.onResultRecive(new Pair<Integer, List<Annotation>>(docIndex, getPage(docIndex).getAnnotations()));
             }
         }

@@ -1,5 +1,7 @@
 package com.foobnix.model;
 
+import com.foobnix.android.utils.Objects;
+import com.foobnix.android.utils.JsonDB;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
@@ -38,6 +40,7 @@ import com.foobnix.pdf.info.view.DragingPopup;
 import com.foobnix.pdf.info.wrapper.PasswordState;
 import com.foobnix.pdf.search.view.AsyncProgressResultToastTask;
 import com.foobnix.ui2.AppDB;
+import com.foobnix.ui2.FileMetaCore;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -136,6 +139,7 @@ public class AppProfile {
         bookCount = AppDB.get()
                          .getCount();
         AppData.get().clearRecentCache();
+        FileMetaCore.startEstimatingMissingPages();
         LOG.d("AppProfile init bookCount", profile, bookCount,appDB);
 
         SYNC_FOLDER_ROOT = new File(AppSP.get().getRootPath(c));
@@ -180,6 +184,50 @@ public class AppProfile {
         ExtUtils.init(c);
         FontExtractor.extractFonts(c);
 
+    }
+
+    /**
+     * The profile's settings for a process that only reads books - the cover process, see
+     * com.foobnix.sys.CoverRenderService: the settings and the CSS a book is opened with, without
+     * the library, the sync or anything else {@link #init} writes, which is the app's own process's
+     * to do.
+     */
+    public synchronized static void initToRead(Context c) {
+        AppSP.get().init(c);
+        profile = getCurrent();
+        profileRootPath = AppSP.get().getRootPath(c);
+        SYNC_FOLDER_ROOT = new File(profileRootPath);
+        SYNC_FOLDER_BOOKS = new File(SYNC_FOLDER_ROOT, "Books");
+        SYNC_FOLDER_DICT = new File(SYNC_FOLDER_ROOT, "dict");
+        FONT_LOCAL_ZIP = new File(SYNC_FOLDER_ROOT, "fonts.zip.pack");
+        syncFontFolder = new File(SYNC_FOLDER_ROOT, "Fonts");
+        syncTestFolder = new File(SYNC_FOLDER_ROOT, "Test");
+        SYNC_FOLDER_PROFILE = new File(SYNC_FOLDER_ROOT, PROFILE_PREFIX + getCurrent());
+        SYNC_FOLDER_DEVICE_PROFILE = new File(SYNC_FOLDER_PROFILE, DEVICE_MODEL);
+        syncState = new File(SYNC_FOLDER_DEVICE_PROFILE, APP_STATE_JSON);
+        syncCSS = new File(SYNC_FOLDER_DEVICE_PROFILE, APP_CSS_JSON);
+        AppState.get().loadInit(c);
+        BookCSS.get().load1(c);
+    }
+
+    /**
+     * The folders the library is built from: the user's, and Librera/Books, where synced books
+     * arrive. That one is not theirs to manage, so it stays out of the list settings shows, and it
+     * is left out here too when a folder of theirs already holds it.
+     */
+    public static List<String> libraryFolders() {
+        final List<String> folders = new ArrayList<>(JsonDB.get(BookCSS.get().searchPathsJson));
+        if (SYNC_FOLDER_BOOKS == null) {
+            return folders;
+        }
+        final String books = SYNC_FOLDER_BOOKS.getPath() + "/";
+        for (String folder : folders) {
+            if (folder != null && books.startsWith(folder.endsWith("/") ? folder : folder + "/")) {
+                return folders;
+            }
+        }
+        folders.add(SYNC_FOLDER_BOOKS.getPath());
+        return folders;
     }
 
     public static List<File> getAllFiles(String name) {
@@ -260,8 +308,10 @@ public class AppProfile {
 
     public static List<String> getAllProfiles() {
         final File[] files = SYNC_FOLDER_ROOT.listFiles();
+        // A list the caller may change: the profiles dialog refills this very list when a
+        // profile is added, and the folder may not exist yet on the first one.
         if (files == null) {
-            return Collections.emptyList();
+            return new ArrayList<>();
         }
         List<String> res = new ArrayList<>();
         for (File file : files) {
@@ -275,8 +325,51 @@ public class AppProfile {
         return res;
     }
 
+    /**
+     * Whether there is a profile of that name, in any letter case: shared storage has one folder
+     * for "Work" and "work".
+     */
+    public static boolean hasProfile(String name) {
+        for (String profile : getAllProfiles()) {
+            if (profile.equalsIgnoreCase(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The settings go back to the defaults. What the user put together themselves is no setting,
+     * though it is kept in the same files: the library folders and the storages handed over, the
+     * OPDS catalogs and the radio stations. The list of books taken out of the library stays too.
+     */
+    public static void resetSettings(Context c) {
+        final BookCSS css = new BookCSS();
+        css.resetToDefault(c);
+        css.searchPathsJson = BookCSS.get().searchPathsJson;
+        css.pathSAF = BookCSS.get().pathSAF;
+        IO.writeObjSync(syncCSS, css);
+
+        final AppState state = new AppState();
+        state.defaults(c);
+        state.allOPDSLinks = AppState.get().allOPDSLinks;
+        state.streamSources = AppState.get().streamSources;
+        state.streamRecent = AppState.get().streamRecent;
+        state.streamTitle = AppState.get().streamTitle;
+        IO.writeObjSync(syncState, state);
+
+        // The settings in use are the old ones until the app starts again, and the save on the way
+        // there wrote them back over these if any had changed since they were last saved
+        AppState.get().hashCode = Objects.hashCode(AppState.get(), false);
+        BookCSS.get().hashCode = Objects.hashCode(BookCSS.get(), false);
+    }
+
     public static void ceateProfiles(Context c, String name) {
         name = name.replace(" ", "");
+        if (hasProfile(name)) {
+            LOG.d("Profile exists", name);
+            return;
+        }
         final File profileFolder = new File(SYNC_FOLDER_ROOT, PROFILE_PREFIX + name + "/" + DEVICE_MODEL);
         profileFolder.mkdirs();
 
@@ -497,7 +590,7 @@ public class AppProfile {
                           return;
                       }
 
-                      if (getAllProfiles().contains(text)) {
+                      if (hasProfile(text)) {
                           Toast.makeText(a, R.string.incorrect_value, Toast.LENGTH_SHORT)
                                .show();
                           return;

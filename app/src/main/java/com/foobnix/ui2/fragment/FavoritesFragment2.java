@@ -170,16 +170,14 @@ public class FavoritesFragment2 extends UIFragment<FileMeta> {
             @Override public boolean onLongClick(View v) {
                 AppState.get().sortByFavoriteReverse = !AppState.get().sortByFavoriteReverse;
                 onSort.setImageResource(
-                        AppState.get().sortByFavoriteReverse ? R.drawable.glyphicons_477_sort_attributes_alt :
-                                R.drawable.glyphicons_476_sort_attributes);
+                        PopupHelper.sortIcon(!AppState.get().sortByFavoriteReverse));
                 populate();
                 return true;
             }
         });
         sortOrder.setVisibility(View.GONE);
 
-        onSort.setImageResource(AppState.get().sortByFavoriteReverse ? R.drawable.glyphicons_477_sort_attributes_alt :
-                R.drawable.glyphicons_476_sort_attributes);
+        onSort.setImageResource(PopupHelper.sortIcon(!AppState.get().sortByFavoriteReverse));
         onSort.setContentDescription(getString(R.string.cd_sort_results));
 
         onSort.setOnClickListener(new OnClickListener() {
@@ -190,6 +188,7 @@ public class FavoritesFragment2 extends UIFragment<FileMeta> {
                         getActivity().getString(R.string.by_date), //
                         getActivity().getString(R.string.publication_date), //
                         getActivity().getString(R.string.by_size), //
+                        getActivity().getString(R.string.by_number_of_pages), //
                         getActivity().getString(R.string.date_added), //
                         getActivity().getString(R.string.by_file_name), //
                         getActivity().getString(R.string.by_title), //
@@ -202,6 +201,7 @@ public class FavoritesFragment2 extends UIFragment<FileMeta> {
                         AppState.BR_SORT_BY_DATE, //
                         AppState.BR_SORT_BY_YEAR, //
                         AppState.BR_SORT_BY_SIZE, //
+                        AppState.BR_SORT_BY_PAGES, //
                         AppState.BR_SORT_BY_STAR_TIME, //
                         AppState.BR_SORT_BY_PATH, //
                         AppState.BR_SORT_BY_TITLE, //
@@ -211,6 +211,12 @@ public class FavoritesFragment2 extends UIFragment<FileMeta> {
                                                        );//
 
                 MyPopupMenu menu = new MyPopupMenu(getActivity(), v);
+                PopupHelper.addSortOrder(menu, !AppState.get().sortByFavoriteReverse,
+                        PopupHelper.sortName(names, ids, AppState.get().sortByFavorite), () -> {
+                    AppState.get().sortByFavoriteReverse = !AppState.get().sortByFavoriteReverse;
+                    onSort.setImageResource(PopupHelper.sortIcon(!AppState.get().sortByFavoriteReverse));
+                    populate();
+                });
                 for (int i = 0; i < names.size(); i++) {
                     String name = names.get(i);
                     final int j = i;

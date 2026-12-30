@@ -62,11 +62,20 @@ public interface DecodeService {
 
 	}
 
-    void addAnnotation(Map<Integer, List<PointF>> points, int color, float width, float alpha, ResultResponse<Pair<Integer, List<Annotation>>> resultResponse);
+    void addAnnotation(Map<Integer, List<List<PointF>>> points, int color, float width, float alpha, ResultResponse<Pair<Integer, List<Annotation>>> resultResponse);
 
 	Map<Integer, CodecPageHolder> getPages();
 
 	void deleteAnnotation(final long pageHandle, final int page, final int index, final ResultResponse<List<Annotation>> response);
+
+	/** Erases several annotations of one page, the highest index first, as one task on a page opened afresh. */
+	void deleteAnnotations(final int page, final List<Integer> indexes, final ResultResponse<List<Annotation>> response);
+
+	/** Moves a drawing on a page by dx, dy in page units, and hands back the page's annotations. */
+	void moveAnnotation(final long pageHandle, final int page, final int index, final float dx, final float dy, final ResultResponse<List<Annotation>> response);
+
+	/** Gives a drawing a colour (unless null) and a line width (when above 0), and hands back the page's annotations. */
+	void styleAnnotation(final long pageHandle, final int page, final int index, final float[] color, final float width, final ResultResponse<List<Annotation>> response);
 
 	boolean hasAnnotationChanges();
 
@@ -85,6 +94,9 @@ public interface DecodeService {
     List<PageLink> getLinksForPage(int page);
 
     CodecDocument getCodecDocument();
+
+    /** Frees what the document keeps for its pages. They are opened again as they are decoded. */
+    void releasePages();
 
     void shutdown() ;
     void restore() ;

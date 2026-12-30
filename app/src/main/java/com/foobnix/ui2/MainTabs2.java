@@ -2,6 +2,8 @@ package com.foobnix.ui2;
 
 import static com.foobnix.pdf.info.Android6.MY_PERMISSIONS_REQUEST_WES;
 
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.SearchManager;
@@ -20,10 +22,12 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.KeyEvent;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.View.OnClickListener;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -39,20 +43,23 @@ import androidx.viewpager.widget.ViewPager;
 import androidx.viewpager.widget.ViewPager.OnPageChangeListener;
 
 import com.cloudrail.si.CloudRail;
+import com.bumptech.glide.Glide;
 import com.foobnix.android.utils.Apps;
 import com.foobnix.android.utils.Dips;
 import com.foobnix.android.utils.JsonDB;
 import com.foobnix.android.utils.LOG;
-import com.foobnix.android.utils.Safe;
+import com.foobnix.android.utils.Views;
 import com.foobnix.android.utils.StringDB;
 import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.drive.GFile;
 import com.foobnix.drive.GoogleAuth;
+import com.foobnix.librerax.LibreraX;
 import com.foobnix.ext.CacheZipUtils.CacheDir;
 import com.foobnix.model.AppBook;
 import androidx.fragment.app.Fragment;
 
 import com.foobnix.model.AppProfile;
+import com.foobnix.pdf.info.TempBook;
 import com.foobnix.pdf.info.widget.PrefDialogs;
 import com.foobnix.model.AppSP;
 import com.foobnix.model.AppState;
@@ -71,6 +78,7 @@ import com.foobnix.pdf.info.R;
 import com.foobnix.pdf.info.view.AlertDialogs;
 import com.foobnix.pdf.info.TintUtil;
 import com.foobnix.pdf.info.model.BookCSS;
+import androidx.lifecycle.Lifecycle;
 import com.foobnix.pdf.info.view.BrightnessHelper;
 import com.foobnix.pdf.info.view.Dialogs;
 import com.foobnix.pdf.info.view.MyProgressBar;
@@ -88,6 +96,7 @@ import com.foobnix.ui2.adapter.TabsAdapter2;
 import com.foobnix.ui2.fragment.BookmarksFragment2;
 import com.foobnix.ui2.fragment.BrowseFragment2;
 import com.foobnix.ui2.fragment.OpdsFragment2;
+import com.foobnix.ui2.fragment.GoogleDriveFragment2;
 import com.foobnix.ui2.fragment.PrefFragment2;
 import com.foobnix.ui2.fragment.RecentFragment2;
 import com.foobnix.ui2.fragment.SearchFragment2;
@@ -126,11 +135,14 @@ public class MainTabs2 extends AdsFragmentActivity {
     public static String EXTRA_SEACH_TEXT = "EXTRA_SEACH_TEXT";
     public static String EXTRA_NOTIFY_REFRESH = "EXTRA_NOTIFY_REFRESH";
     public boolean isEink = false;
+    // A self test is running: the screen is kept on meanwhile
+    private boolean selfTestRunning = false;
     ViewPager pager;
     List<UIFragment> tabFragments;
     TabsAdapter2 adapter;
     ImageView imageMenu;
     View imageMenuParent, overlay;
+    private boolean coversReleased;
     TextView toastBrightnessText, onSubscribe;
     Handler handler;
     SwipeRefreshLayout swipeRefreshLayout;
@@ -193,7 +205,7 @@ public class MainTabs2 extends AdsFragmentActivity {
         if (a == null || swipeRefreshLayout == null) {
             return false;
         }
-        return AppSP.get().isEnableSync && GoogleAuth.isAuthorized(a) && BookCSS.get().isSyncPullToRefresh;
+        return AppSP.get().isEnableSync && GFile.isSignedIn(a) && BookCSS.get().isSyncPullToRefresh;
     }
 
     public static void startActivity(Activity c, int tab) {
@@ -287,7 +299,10 @@ public class MainTabs2 extends AdsFragmentActivity {
         }
 
         if (requestCode == REQUEST_CODE_ADD_RESOURCE && resultCode == Activity.RESULT_OK) {
-            getContentResolver().takePersistableUriPermission(data.getData(), Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            if (!takeSafPermission(this, data)) {
+                Toast.makeText(this, R.string.fail, Toast.LENGTH_SHORT).show();
+                return;
+            }
             Uri uri = data.getData();
 
             String pathSAF = uri.toString();
@@ -326,6 +341,40 @@ public class MainTabs2 extends AdsFragmentActivity {
     }
 
     /**
+     * Keeps the access to a folder the system picker handed over. Only what the picker granted can
+     * be kept: some providers give read access only, or nothing persistable at all, and asking for
+     * more throws a SecurityException.
+     *
+     * @return whether the access was kept
+     */
+    static boolean takeSafPermission(Activity activity, Intent data) {
+        if (data == null || data.getData() == null) {
+            return false;
+        }
+        int granted = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        if (granted == 0) {
+            granted = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        }
+        try {
+            activity.getContentResolver().takePersistableUriPermission(data.getData(), granted);
+            return true;
+        } catch (SecurityException e) {
+            LOG.e(e);
+        }
+        if (granted == Intent.FLAG_GRANT_READ_URI_PERMISSION) {
+            return false;
+        }
+        try {
+            activity.getContentResolver().takePersistableUriPermission(data.getData(),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            return true;
+        } catch (SecurityException e) {
+            LOG.e(e);
+            return false;
+        }
+    }
+
+    /**
      * Takes in a folder the user handed over through the system's picker, wherever it was asked
      * for. It is kept as a storage too, so the folders screen can reach it, and put into the
      * library paths; {@code rebuild} then says whether the library is scanned again here, which
@@ -340,8 +389,10 @@ public class MainTabs2 extends AdsFragmentActivity {
             return false;
         }
         Uri uri = data.getData();
-        activity.getContentResolver().takePersistableUriPermission(uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        if (!takeSafPermission(activity, data)) {
+            Toast.makeText(activity, R.string.fail, Toast.LENGTH_SHORT).show();
+            return false;
+        }
 
         String pathSAF = uri.toString();
         // the same folder handed over again - after a reinstall - is not listed twice
@@ -575,10 +626,20 @@ public class MainTabs2 extends AdsFragmentActivity {
         // testIntentHandler();
 
        // if (Android6.canWrite(this)) {
-            BrightnessHelper.applyBrigtness(this);
-            BrightnessHelper.updateOverlay(overlay);
+            BrightnessHelper.applySystemBrigtness(this);
+            hideOverlay();
     //    }
         GFile.runSyncService(this);
+    }
+
+    /**
+     * There is no overlay while the app password is asked: onCreate stops before the layout is
+     * set, and the screen still goes on to be shown under the prompt.
+     */
+    private void hideOverlay() {
+        if (overlay != null) {
+            overlay.setVisibility(View.GONE);
+        }
     }
 
     @Override
@@ -630,6 +691,13 @@ public class MainTabs2 extends AdsFragmentActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // A new start of the app rather than the screen turning: the notice comes back.
+        if (savedInstanceState == null) {
+            LibreraX.migrateNoticeClosed = false;
+            // Copies of other apps' books left by a process that went down with one open
+            TempBook.sweep(getApplicationContext());
+        }
+
         if (!isTaskRoot() && getIntent().hasCategory(Intent.CATEGORY_LAUNCHER) && Intent.ACTION_MAIN.equals(getIntent().getAction())) {
             finish();
             return;
@@ -663,12 +731,32 @@ public class MainTabs2 extends AdsFragmentActivity {
         DocumentController.doContextMenu(this);
 
         setContentView(R.layout.main_tabs);
+        // A self test running: the screen stays on while the library is open, so it is not
+        // put to sleep part way through a long run
+        com.foobnix.work.SelfTestWorker.watch(this).observe(this, infos -> {
+            boolean running = false;
+            if (infos != null) {
+                for (androidx.work.WorkInfo info : infos) {
+                    if (info.getState() == androidx.work.WorkInfo.State.RUNNING
+                            || info.getState() == androidx.work.WorkInfo.State.ENQUEUED) {
+                        running = true;
+                    }
+                }
+            }
+            selfTestRunning = running;
+            if (running) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else if (!Dips.isEInk()) {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        });
         // With the tabs floating at the foot, the headers float at the top too: the page
         // runs the whole height of the screen and they are drawn over it.
         // The page runs the whole height of the screen either way: the chrome floats over
         // it, at the head or at the foot, and carries the status bar itself.
         DocumentController.applyEdgeToEdge(this, true,
                                            SlidingTabLayout.floatingTint(TintUtil.color));
+        inkStatusBar();
 
         imageMenu = findViewById(R.id.imageMenu1);
         imageMenuParent = findViewById(R.id.imageParent1);
@@ -687,10 +775,19 @@ public class MainTabs2 extends AdsFragmentActivity {
 
         overlay = findViewById(R.id.overlay);
 
+        // The library lies under the book being read, and its covers - dozens of them on a
+        // tablet, a megabyte each - stayed in memory with it, counted by Google Play once the app
+        // is in the background. Glide gives them back on onStop and onStart binds them again.
+        Glide.with(this).clearOnStop();
+
         toastBrightnessText = findViewById(R.id.toastBrightnessText);
         toastBrightnessText.setVisibility(View.GONE);
         TintUtil.setDrawableTint(toastBrightnessText.getCompoundDrawables()[0], Color.WHITE);
 
+        // Signed in to sync: its tab shown, once
+        if (GFile.isSignedIn(this) && UITab.showSyncTabOnce()) {
+            AppProfile.save(this);
+        }
         tabFragments = new ArrayList<UIFragment>();
 
         try {
@@ -927,7 +1024,7 @@ public class MainTabs2 extends AdsFragmentActivity {
 
             try {
                 AppBook book = SharedBooks.load(AppSP.get().lastBookPath);
-                if (book.p > 0.9999) {
+                if (book.getPercent() > 0.9999) {
                     LOG.d("Open Last book skipped", book.p);
                     Toast.makeText(MainTabs2.this, R.string.the_book_is_complete, Toast.LENGTH_LONG).show();
                     return;
@@ -937,7 +1034,7 @@ public class MainTabs2 extends AdsFragmentActivity {
             }
 
             boolean isEasyMode = AppSP.get().readingMode == AppState.READING_MODE_BOOK;
-            Safe.run(() -> {
+            Views.handler.post(() -> {
 
                 Intent
                         intent =
@@ -1022,20 +1119,57 @@ public class MainTabs2 extends AdsFragmentActivity {
         });
     }
 
-    // A sync is drawn in the preferences now, and nowhere else in the app; here the message
-    // only lets go of the pull-to-refresh wheel that may have started it.
+    // Most syncs find nothing to do and are over in a moment: only one that takes a while is
+    // shown, as the Sync tab's icon turning - no line across the whole bar
+    private final Runnable showSyncProgress = () -> {
+        final int tab = syncTabIndex();
+        if (tab >= 0 && indicator != null) {
+            indicator.spinTabIcon(tab, R.drawable.glyphicons_82_refresh);
+        }
+    };
+
+    /** Where the Sync tab stands in the bar, -1 when it is not shown. */
+    private int syncTabIndex() {
+        if (tabFragments == null) {
+            return -1;
+        }
+        for (int i = 0; i < tabFragments.size(); i++) {
+            if (tabFragments.get(i) instanceof GoogleDriveFragment2) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    // The message also lets go of the pull-to-refresh wheel that may have started the sync.
     @Subscribe(threadMode = ThreadMode.MAIN)
     public void onShowSycn(MessageSync msg) {
         try {
             swipeRefreshLayout.setRefreshing(false);
+            showSyncState(msg.state == MessageSync.STATE_VISIBLE);
         } catch (Exception e) {
             LOG.e(e);
         }
     }
 
+    private void showSyncState(boolean running) {
+        if (indicator == null) {
+            return;
+        }
+        indicator.removeCallbacks(showSyncProgress);
+        if (running) {
+            indicator.postDelayed(showSyncProgress, 400);
+        } else {
+            indicator.stopTabIcon();
+        }
+    }
+
     @Subscribe
     public void onMessegeBrightness(MessegeBrightness msg) {
-        BrightnessHelper.onMessegeBrightness(handler, msg, toastBrightnessText, overlay);
+        if (!getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) {
+            return;
+        }
+        BrightnessHelper.onMessegeBrightness(handler, msg, toastBrightnessText, overlay, false);
     }
 
     @Subscribe
@@ -1062,6 +1196,7 @@ public class MainTabs2 extends AdsFragmentActivity {
         super.onPause();
 
         LocalBroadcastManager.getInstance(this).unregisterReceiver(broadcastReceiver);
+        LocalBroadcastManager.getInstance(this).unregisterReceiver(selfTestFinished);
         AppProfile.save(this);
         IMG.pauseRequests(this);
 
@@ -1070,15 +1205,36 @@ public class MainTabs2 extends AdsFragmentActivity {
         }
     }
 
+    private final android.content.BroadcastReceiver selfTestFinished = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            com.foobnix.work.SelfTestWorker.showSummaryIfReady(MainTabs2.this);
+        }
+    };
+
+    /**
+     * On Ink the chrome is paper white, the strip at the head and the header alike, so the
+     * clock and the icons over it are drawn dark; light, they were white on white.
+     */
+    private void inkStatusBar() {
+        if (AppState.get().appTheme != AppState.THEME_INK) {
+            return;
+        }
+        androidx.core.view.WindowInsetsControllerCompat controller =
+                androidx.core.view.WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        controller.setAppearanceLightStatusBars(true);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        // A sync that started or ended while the library was away
+        showSyncState(com.foobnix.work.SynctornizatoinWorker.isRunning);
 
         //AppsConfig.isCloudsEnable = UITab.isShowCloudsPreferences();
         AppsConfig.isCloudsEnable = false;
 
         LOG.d(TAG, "onResume");
-        if (Dips.isEInk()) {
+        if (Dips.isEInk() || selfTestRunning) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } else {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1086,10 +1242,18 @@ public class MainTabs2 extends AdsFragmentActivity {
         LOG.d("FLAG clearFlags", "FLAG_KEEP_SCREEN_ON", "clear");
 
         DocumentController.chooseFullScreen(this, AppState.get().fullScreenMainMode);
+        inkStatusBar();
         TintUtil.updateAll();
+        BrightnessHelper.applySystemBrigtness(this);
+        hideOverlay();
 
         LocalBroadcastManager.getInstance(this)
                              .registerReceiver(broadcastReceiver, new IntentFilter(UIFragment.INTENT_TINT_CHANGE));
+        // A self test that finished while the library was away shows its result now, and one
+        // finishing while it is open, as it does
+        LocalBroadcastManager.getInstance(this)
+                             .registerReceiver(selfTestFinished, new IntentFilter(com.foobnix.work.SelfTestWorker.ACTION_FINISHED));
+        com.foobnix.work.SelfTestWorker.showSummaryIfReady(this);
         if (swipeRefreshLayout != null) {
             swipeRefreshLayout.setEnabled(isPullToRefreshEnable());
         }
@@ -1150,9 +1314,24 @@ public class MainTabs2 extends AdsFragmentActivity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        // Glide gave the covers back when the library went out of sight, see onCreate
+        if (coversReleased) {
+            coversReleased = false;
+            if (tabFragments != null) {
+                for (UIFragment fragment : tabFragments) {
+                    fragment.rebindItems();
+                }
+            }
+        }
+    }
+
+    @Override
     protected void onStop() {
         super.onStop();
         SharedBooks.cache.clear();
+        coversReleased = overlay != null;
     }
 
     @Override
@@ -1231,11 +1410,50 @@ public class MainTabs2 extends AdsFragmentActivity {
             if (!tabFragments.isEmpty() && tabFragments.get(pager.getCurrentItem()).isBackPressed()) {
                 return;
             }
+            if (focusCurrentTab()) {
+                return;
+            }
             RefiewForm.show(this, closeActivityRunnable);
         } else {
             closeActivityRunnable.run();
 
         }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        switch (event.getKeyCode()) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_TAB:
+                UIFragment.onArrowKey();
+                break;
+            default:
+                break;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    /**
+     * With a TV remote, Back from a tab's page goes to that tab in the tab bar first: a long
+     * list is a long way down to the bar otherwise. Back from there opens the menu as before.
+     */
+    private boolean focusCurrentTab() {
+        if (pager == null || indicator == null || pager.isInTouchMode()) {
+            return false;
+        }
+        View focused = getCurrentFocus();
+        boolean inPage = false;
+        for (View v = focused; v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+            if (v == pager) {
+                inPage = true;
+                break;
+            }
+        }
+        View tab = indicator.getmTabStrip().getChildAt(pager.getCurrentItem());
+        return inPage && tab != null && tab.isShown() && tab.requestFocus();
     }
 
     @Override

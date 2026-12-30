@@ -39,11 +39,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * A WebView may only be created and called from the main thread, while Librera decodes pages on a
  * worker - the single Glide source thread in paged mode, the single {@code DecodeServiceBase} loop
  * in scroll mode. So every call here posts its work to the main thread and blocks the caller until
- * the answer comes back, the pattern {@link com.foobnix.android.utils.WebViewUtils} already uses to
- * rasterise MathML during an epub conversion.
+ * the answer comes back.
  *
  * <b>The WebView has to be attached to a window</b>, which is why this needs an activity on screen.
- * {@code WebViewUtils} gets away with an unattached one because it renders a single document, but
  * Chromium builds no subframe tree for a WebView outside a window: the iframe foliate paginates a
  * section in never navigates - its document stays empty at {@code about:blank} and its load event
  * never fires - and {@code View.layout} alone does not resize the web contents either, so the page
@@ -102,6 +100,9 @@ class FoliateRenderer {
     private volatile int pageWidth;
 
     private volatile int pageHeight;
+
+    /** See {@link #isSized}. */
+    private volatile boolean sized = true;
 
     /**
      * Where the last open's time went, in ms: {@code create} the WebView, {@code ready} the shell
@@ -286,6 +287,40 @@ class FoliateRenderer {
         local.loadUrl(FoliateServer.SHELL_URL);
     }
 
+    /**
+     * Puts the WebView back in a window when the one it was parked in has gone. A reader the
+     * system relaunches - a Samsung DeX or desktop window made another size recreates the
+     * activity - goes on with the book it already had open (ImageExtractor keeps it), and so with
+     * this renderer, whose WebView still hangs off the old activity's views. Out of any window it
+     * is never laid out again: a resize to the new window does not take, and the pages go on
+     * coming out at the size of the old one - cut off on the right in a smaller window, a narrow
+     * column in a larger one. It is moved to the activity on screen now. Main thread only.
+     */
+    private void rehost(final WebView local) {
+        if (local.isAttachedToWindow()) {
+            return;
+        }
+        final ViewGroup root = contentRoot();
+        if (root == null || root == host) {
+            return;
+        }
+        try {
+            final ViewGroup old = host;
+            if (old != null) {
+                old.removeView(local);
+            }
+            if (local.getParent() instanceof ViewGroup) {
+                ((ViewGroup) local.getParent()).removeView(local);
+            }
+            root.addView(local, 0, new ViewGroup.LayoutParams(pageWidth, pageHeight));
+            local.setTranslationX(-2f * pageWidth);
+            host = root;
+            LOG.d("FOLIATE!rehost", LibreraApp.getResumedActivity(), pageWidth + "x" + pageHeight);
+        } catch (Throwable e) {
+            LOG.e(e);
+        }
+    }
+
     /** The content view of the activity on screen, or null when there is none. */
     private static ViewGroup contentRoot() {
         final Activity activity = LibreraApp.getResumedActivity();
@@ -408,12 +443,29 @@ class FoliateRenderer {
         }
     }
 
+    /** How many pictures the page had when it was last drawn again; see {@link #redraw}. */
+    private volatile int redrawImages;
+
     /** Draws the current page again, without moving the book. */
     Bitmap redraw(final int width, final int height) {
-        if (call("settle", new JSONObject(), CALL_TIMEOUT_MS) == null) {
+        final String answer = call("settle", new JSONObject(), CALL_TIMEOUT_MS);
+        if (answer == null) {
             return null;
         }
+        try {
+            redrawImages = Math.max(0, new JSONObject(answer).optInt("images", 0));
+        } catch (Throwable e) {
+            redrawImages = 0;
+        }
         return capture(width, height);
+    }
+
+    /**
+     * How many pictures are on the page the last {@link #redraw} drew: a page with one and no
+     * words - a cover - draws blank until the picture reaches the view's frames, a few draws on.
+     */
+    int getRedrawImages() {
+        return redrawImages;
     }
 
     /**
@@ -458,6 +510,14 @@ class FoliateRenderer {
         return out[0];
     }
 
+    /**
+     * Whether the page came out at the size {@link #resize} gave it last. When it did not, the
+     * pages can still be counted and shown, but the count is that of another size.
+     */
+    boolean isSized() {
+        return sized;
+    }
+
     /** Re-lays the WebView out, for a page size that is not the one the book was opened at. */
     boolean resize(final int width, final int height) {
         if (width == pageWidth && height == pageHeight) {
@@ -474,6 +534,9 @@ class FoliateRenderer {
             public void run() {
                 try {
                     final WebView local = web;
+                    if (local != null) {
+                        rehost(local);
+                    }
                     final ViewGroup.LayoutParams params = local == null ? null : local.getLayoutParams();
                     if (params != null) {
                         // The params the parent generated, resized in place - replacing them with
@@ -496,8 +559,23 @@ class FoliateRenderer {
         if (!await(done, CALL_TIMEOUT_MS, "resize")) {
             return false;
         }
-        // The paginator re-columnises on its own resize observer; let it settle
-        return call("settle", new JSONObject(), CALL_TIMEOUT_MS) != null;
+        // The new size reaches the page a while after the layout, and the paginator re-columnises
+        // on its own resize observer; let both settle
+        sized = false;
+        try {
+            final JSONObject args = new JSONObject();
+            args.put("width", pageWidth);
+            args.put("height", pageHeight);
+            final String answer = call("settle", args, CALL_TIMEOUT_MS);
+            if (answer == null) {
+                return false;
+            }
+            sized = new JSONObject(answer).optBoolean("sized");
+            return true;
+        } catch (Throwable e) {
+            LOG.e(e);
+            return false;
+        }
     }
 
     /** The CFI of the page the book is on, or null. */
@@ -603,6 +681,40 @@ class FoliateRenderer {
         return call("text", new JSONObject(), CALL_TIMEOUT_MS);
     }
 
+    /**
+     * The text and the words of several pages, each as {@link #text()} and {@link #words()} give
+     * them, in one round trip and without drawing any of them. It leaves the book on the last.
+     *
+     * @return one entry per page, {@code {"text": ..., "words": ...}} or null for a page that
+     *         would not lay out; <code>null</code> when the call itself failed
+     */
+    JSONArray pages(final int[] sections, final float[] fractions) {
+        final JSONObject args = new JSONObject();
+        try {
+            final JSONArray places = new JSONArray();
+            for (int i = 0; i < sections.length; i++) {
+                final JSONObject place = new JSONObject();
+                place.put("index", sections[i]);
+                place.put("fraction", fractions[i]);
+                places.put(place);
+            }
+            args.put("pages", places);
+        } catch (Throwable e) {
+            LOG.e(e);
+            return null;
+        }
+        final String answer = call("pages", args, CALL_TIMEOUT_MS);
+        if (answer == null) {
+            return null;
+        }
+        try {
+            return new JSONObject(answer).getJSONArray("pages");
+        } catch (Throwable e) {
+            LOG.e(e);
+            return null;
+        }
+    }
+
     /** The current page's links with their rectangles, as JSON, or null. */
     String links() {
         return call("links", new JSONObject(), CALL_TIMEOUT_MS);
@@ -628,8 +740,10 @@ class FoliateRenderer {
             config.put("width", pageWidth);
             config.put("height", pageHeight);
             config.put("fontSizePx", FoliateCss.rootFontSizePx());
+            config.put("fontDensity", FoliateCss.fontDensity());
             config.put("before", FoliateCss.before());
             config.put("after", FoliateCss.after(bookPath));
+            config.put("justifyAs", com.foobnix.pdf.info.model.BookCSS.get().justifyAs());
             final int[] paginator = FoliateCss.paginatorConfig();
             // Device pixels; the page knows its own scale, so it turns them into the percentage
             // and the CSS pixels the paginator wants
@@ -677,6 +791,7 @@ class FoliateRenderer {
                             return;
                         }
                         try {
+                            rehost(local);
                             local.evaluateJavascript(script, null);
                         } catch (Throwable e) {
                             LOG.e(e);

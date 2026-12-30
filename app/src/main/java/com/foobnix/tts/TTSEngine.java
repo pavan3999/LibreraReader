@@ -3,6 +3,8 @@ package com.foobnix.tts;
 import android.annotation.TargetApi;
 import android.content.Context;
 import android.icu.util.ULocale;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.content.Intent;
@@ -10,10 +12,14 @@ import android.content.pm.ResolveInfo;
 import android.media.MediaPlayer.OnCompletionListener;
 import android.provider.Settings;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.TextToSpeech.EngineInfo;
 import android.speech.tts.TextToSpeech.OnInitListener;
 import android.speech.tts.TextToSpeech.OnUtteranceCompletedListener;
+import android.speech.tts.Voice;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.widget.Toast;
 
@@ -48,9 +54,14 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.text.DecimalFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Executor;
+import java.util.Map;
+import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
 
@@ -67,14 +78,43 @@ public class TTSEngine {
     volatile TextToSpeech ttsEngine;
     // The engine Librera asked for by name, or null when it left the choice to the system.
     private volatile String enginePackage;
-    private boolean initialized;
+    private volatile boolean initialized;
     private boolean initializationFailed;
     private String pendingText;
     private int generation;
     private final List<OnInitListener> lateInitListeners = new ArrayList<OnInitListener>();
     volatile MediaPlayer mp;
+    /**
+     * Whether the player is ready to play. A file is prepared at once; a stream from the network
+     * prepares in the background, and until then the player may not be started, paused, asked
+     * its position or moved - each of those would put it into its error state.
+     */
+    private volatile boolean mpPrepared;
+    /** A play asked for while the stream still prepares: it starts when it is ready. */
+    private volatile boolean mpStartWhenPrepared;
+    /**
+     * Whether the player was started and not paused since. MediaPlayer.isPlaying() is false for a
+     * while each time a stream fills its buffer again, after a pause too: asked then, a second tap
+     * on play/pause took the radio for stopped and started it once more instead of pausing it.
+     */
+    private volatile boolean mp3Started;
     Timer mTimer;
+    /**
+     * Never waited for by a thread the engine calls back on: TextToSpeech holds a lock of its own
+     * around onInit, and takes the same one for every request. See {@link #callbacks}.
+     */
     Object helpObject = new Object();
+    /**
+     * Where an engine's onInit is answered. Not in the call itself: it may come on a thread of
+     * the engine's, holding TextToSpeech's lock, and wait there for helpObject, while the main
+     * thread holds helpObject and waits for that lock - neither ever went on (ANR, 10.2.51).
+     */
+    Executor callbacks = task -> new Handler(Looper.getMainLooper()).post(task);
+    /**
+     * Where an engine is let go of. While it is still connecting, TextToSpeech holds its lock
+     * through calls to the engine, and a slow one kept the main thread waiting.
+     */
+    Executor releases = task -> new Thread(task, "@T TTS release").start();
     HashMap<String, String> map = new HashMap<String, String>();
     HashMap<String, String> mapTemp = new HashMap<String, String>();
 
@@ -87,9 +127,7 @@ public class TTSEngine {
      *         asked about the voice or the language.
      */
     public boolean isInitialized() {
-        synchronized (helpObject) {
-            return ttsEngine != null && initialized;
-        }
+        return ttsEngine != null && initialized;
     }
 
     /**
@@ -163,7 +201,17 @@ public class TTSEngine {
 
     }
 
+    public static final String GOOGLE_TTS = "com.google.android.tts";
+
+    /**
+     * @return the engine's name as it is shown. Google's engine calls itself "Speech Recognition
+     *         and Synthesis from Google" in the phone's language, too long for its row: it is
+     *         known by its package and shown by the name it goes by.
+     */
     public static String engineToString(EngineInfo info) {
+        if (GOOGLE_TTS.equals(info.name)) {
+            return "Google TTS";
+        }
         return info.label;
     }
 
@@ -176,10 +224,17 @@ public class TTSEngine {
             initializationFailed = false;
             pendingText = null;
             lateInitListeners.clear();
-            if (ttsEngine != null) {
-                ttsEngine.shutdown();
-            }
+            final TextToSpeech old = ttsEngine;
             ttsEngine = null;
+            if (old != null) {
+                releases.execute(() -> {
+                    try {
+                        old.shutdown();
+                    } catch (Exception e) {
+                        LOG.e(e);
+                    }
+                });
+            }
             enginePackage = null;
         }
 
@@ -219,20 +274,27 @@ public class TTSEngine {
             // (Android then logs "is not allowed to bind to private engine" and stays silent).
             // In that case pick an engine that is actually present instead of inheriting the
             // broken default.
-            final String fallback = resolveUsableEngine(LibreraApp.context);
+            // An engine the reader picked in the TTS dialog comes first, as long as it is still
+            // installed; otherwise the system default, or the fallback for a broken one.
+            final String chosen = chosenEngine(LibreraApp.context);
+            final String fallback = chosen != null ? chosen : resolveUsableEngine(LibreraApp.context);
             enginePackage = fallback;
             final int currentGeneration = ++generation;
             initialized = false;
-            OnInitListener init = status -> {
+            OnInitListener init = status -> callbacks.execute(() -> {
                 final List<OnInitListener> waiting = new ArrayList<OnInitListener>();
                 synchronized (helpObject) {
                     if (generation != currentGeneration) {
                         return;
                     }
-                    initialized = status == TextToSpeech.SUCCESS;
-                    initializationFailed = !initialized;
-                    if (!initialized) {
+                    initializationFailed = status != TextToSpeech.SUCCESS;
+                    if (initializationFailed) {
                         pendingText = null;
+                    } else {
+                        // Before anyone hears of it, so the first sentence is already read in
+                        // the language and the voice that were picked
+                        applyVoiceSettings(ttsEngine);
+                        initialized = true;
                     }
                     waiting.add(callback);
                     waiting.addAll(lateInitListeners);
@@ -251,17 +313,31 @@ public class TTSEngine {
                         }
                     }
                 }
-            };
-            if (fallback != null) {
-                LOG.d(TAG, "default TTS engine unusable, falling back to", fallback);
-                ttsEngine = new TextToSpeech(LibreraApp.context, init, fallback);
-            } else {
-                ttsEngine = new TextToSpeech(LibreraApp.context, init);
+            });
+            try {
+                if (fallback != null) {
+                    LOG.d(TAG, chosen != null ? "TTS engine chosen" : "default TTS engine unusable, falling back to", fallback);
+                }
+                ttsEngine = bind(init, fallback);
+            } catch (SecurityException e) {
+                // An engine that lets no other app bind to it (crash in getTTS, 10.2.51): there
+                // is no speech then, as with no engine at all
+                LOG.e(e);
+                ttsEngine = null;
+                enginePackage = null;
+                lateInitListeners.clear();
+                callbacks.execute(() -> notifyInit(callback, TextToSpeech.ERROR));
             }
         }
 
         return ttsEngine;
 
+    }
+
+    /** @param engine the engine's package, or null for the system's default */
+    TextToSpeech bind(OnInitListener init, String engine) {
+        return engine != null ? new TextToSpeech(LibreraApp.context, init, engine)
+                : new TextToSpeech(LibreraApp.context, init);
     }
 
     private static void notifyInit(OnInitListener waiter, int status) {
@@ -302,7 +378,7 @@ public class TTSEngine {
                 if (first == null) {
                     first = pkg;
                 }
-                if ("com.google.android.tts".equals(pkg)) {
+                if (GOOGLE_TTS.equals(pkg)) {
                     google = pkg;
                 }
                 if (pkg.equals(defaultEngine)) {
@@ -315,6 +391,359 @@ public class TTSEngine {
             LOG.e(e);
             return null;
         }
+    }
+
+    /**
+     * @return the package of the engine picked in the TTS dialog, or null for the system default -
+     *         also when the one picked has since been uninstalled.
+     */
+    static String chosenEngine(Context c) {
+        final String chosen = AppState.get().ttsEngine;
+        if (TxtUtils.isEmpty(chosen)) {
+            return null;
+        }
+        try {
+            for (ResolveInfo info : installedEngines(c)) {
+                if (info != null && info.serviceInfo != null && chosen.equals(info.serviceInfo.packageName)) {
+                    return chosen;
+                }
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return null;
+    }
+
+    /**
+     * Sets the voice, or else the language, picked in the TTS dialog. Neither picked leaves the
+     * engine's own default, which a freshly bound engine already speaks in.
+     */
+    private static void applyVoiceSettings(TextToSpeech tts) {
+        if (tts == null || Build.VERSION.SDK_INT < 21) {
+            return;
+        }
+        final AppState state = AppState.get();
+        try {
+            if (TxtUtils.isNotEmpty(state.ttsVoice)) {
+                final Set<Voice> voices = tts.getVoices();
+                if (voices != null) {
+                    for (Voice voice : voices) {
+                        if (voice != null && state.ttsVoice.equals(voice.getName())) {
+                            if (tts.setVoice(voice) == TextToSpeech.SUCCESS) {
+                                LOG.d(TAG, "voice", voice.getName());
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                }
+                LOG.d(TAG, "voice not available", state.ttsVoice);
+            }
+            if (TxtUtils.isNotEmpty(state.ttsLanguage)) {
+                final Locale locale = Locale.forLanguageTag(state.ttsLanguage);
+                if (tts.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
+                    tts.setLanguage(locale);
+                    LOG.d(TAG, "language", state.ttsLanguage);
+                    // Some engines (Edge TTS) answer every language with their one default voice:
+                    // then the language's first voice is taken instead
+                    final Locale wanted = normalize(locale);
+                    final Voice current = tts.getVoice();
+                    final Locale got = current != null ? normalize(current.getLocale()) : null;
+                    if (wanted != null && !wanted.equals(got)) {
+                        final List<Voice> voices = voicesOf(installedVoices(tts), wanted);
+                        if (!voices.isEmpty() && tts.setVoice(voices.get(0)) == TextToSpeech.SUCCESS) {
+                            LOG.d(TAG, "voice of the language", voices.get(0).getName(), "not", current);
+                        }
+                    }
+                } else {
+                    LOG.d(TAG, "language not available", state.ttsLanguage);
+                }
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+    }
+
+    /**
+     * Binds the engine again, for an engine, language or voice picked in the TTS dialog: a fresh
+     * binding is also the only way back to the engine's own default language and voice.
+     */
+    public void rebind(OnInitListener onInit) {
+        stop();
+        shutdown();
+        getTTS(onInit);
+    }
+
+    /** @return the engines installed, as the bound engine reports them; empty before it is bound. */
+    public List<EngineInfo> getEngines() {
+        try {
+            final TextToSpeech engine = ttsEngine;
+            if (engine != null) {
+                final List<EngineInfo> engines = engine.getEngines();
+                if (engines != null) {
+                    return engines;
+                }
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return new ArrayList<EngineInfo>();
+    }
+
+    /** @return the package of the engine bound to, or null when it cannot be told. */
+    public String getCurrentEnginePackage() {
+        try {
+            final TextToSpeech engine = ttsEngine;
+            if (engine != null) {
+                return enginePackage != null ? enginePackage : engine.getDefaultEngine();
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return null;
+    }
+
+    /**
+     * @return the voices of the bound engine that can be spoken in now, by name, those that need
+     *         no network first. A voice still to be downloaded is left out, as speech in it never
+     *         comes. Asks the engine over Binder for the whole list - not on the main thread.
+     */
+    public List<Voice> getInstalledVoices() {
+        final TextToSpeech engine = ttsEngine;
+        if (engine == null || !isInitialized()) {
+            return new ArrayList<Voice>();
+        }
+        return installedVoices(engine);
+    }
+
+    /** The voices of an engine, as {@link #getInstalledVoices} gives them. */
+    static List<Voice> installedVoices(TextToSpeech engine) {
+        final List<Voice> result = new ArrayList<Voice>();
+        if (Build.VERSION.SDK_INT < 21 || engine == null) {
+            return result;
+        }
+        try {
+            final Set<Voice> voices = engine.getVoices();
+            if (voices != null) {
+                for (Voice voice : voices) {
+                    if (voice == null || voice.getLocale() == null || voice.getName() == null) {
+                        continue;
+                    }
+                    final Set<String> features = voice.getFeatures();
+                    if (features != null && features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) {
+                        continue;
+                    }
+                    result.add(voice);
+                }
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        Collections.sort(result, (a, b) -> {
+            if (a.isNetworkConnectionRequired() != b.isNetworkConnectionRequired()) {
+                return a.isNetworkConnectionRequired() ? 1 : -1;
+            }
+            return a.getName().compareToIgnoreCase(b.getName());
+        });
+        return result;
+    }
+
+    /**
+     * @return the languages the bound engine can speak in now, as language tags ("en-US") mapped
+     *         to their names, sorted by name. Not on the main thread, see {@link #getInstalledVoices}.
+     */
+    public Map<String, String> getInstalledLanguages() {
+        final List<Locale> locales = new ArrayList<Locale>();
+        for (Voice voice : getInstalledVoices()) {
+            locales.add(voice.getLocale());
+        }
+        if (locales.isEmpty() && Build.VERSION.SDK_INT >= 21) {
+            // An engine that lists no voices may still name its languages
+            try {
+                final TextToSpeech engine = ttsEngine;
+                final Set<Locale> available = engine != null && isInitialized() ? engine.getAvailableLanguages() : null;
+                if (available != null) {
+                    locales.addAll(available);
+                }
+            } catch (Exception e) {
+                LOG.e(e);
+            }
+        }
+        final List<String[]> named = new ArrayList<String[]>();
+        final Set<String> seen = new java.util.HashSet<String>();
+        for (Locale locale : locales) {
+            final Locale normal = normalize(locale);
+            if (normal == null) {
+                continue;
+            }
+            final String tag = normal.toLanguageTag();
+            if (seen.add(tag)) {
+                named.add(new String[] { tag, displayName(normal) });
+            }
+        }
+        Collections.sort(named, (a, b) -> a[1].compareToIgnoreCase(b[1]));
+        final Map<String, String> result = new LinkedHashMap<String, String>();
+        for (String[] pair : named) {
+            result.put(pair[0], pair[1]);
+        }
+        return result;
+    }
+
+    /**
+     * @return the language the bound engine speaks in, with its country ("en-US"), or null when
+     *         it is not bound or has none. Not on the main thread, see {@link #getInstalledVoices}.
+     */
+    @SuppressWarnings("deprecation") public Locale getCurrentLocale() {
+        try {
+            final TextToSpeech engine = ttsEngine;
+            if (engine == null || !isInitialized()) {
+                return null;
+            }
+            if (Build.VERSION.SDK_INT >= 21) {
+                final Voice voice = engine.getVoice();
+                if (voice != null && voice.getLocale() != null) {
+                    return normalize(voice.getLocale());
+                }
+            }
+            return normalize(engine.getLanguage());
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return null;
+    }
+
+    /** @return the voice the bound engine speaks in, or null when it cannot be told. Not on the main thread. */
+    public Voice getCurrentVoice() {
+        try {
+            final TextToSpeech engine = ttsEngine;
+            if (engine != null && isInitialized() && Build.VERSION.SDK_INT >= 21) {
+                final Voice voice = engine.getVoice();
+                return voice != null ? voice : engine.getDefaultVoice();
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return null;
+    }
+
+    /**
+     * @return a voice's name as a reader would say it, without what the language row already
+     *         tells: "en-US-AndrewMultilingualNeural" reads "Andrew Multilingual",
+     *         "en-us-x-tpf-local" reads "TPF". A voice that needs the network is marked so; one of
+     *         another country than {@code shown} keeps the country.
+     */
+    public static String voiceName(Context c, Voice voice, Locale shown) {
+        if (voice == null || voice.getName() == null) {
+            return UNKNOWN;
+        }
+        final String full = voice.getName();
+        final Locale locale = normalize(voice.getLocale());
+        String name = full;
+
+        // The locale in front: "en-us-x-", "en-US-", "eng_USA_", "en_"
+        name = name.replaceFirst("(?i)^[a-z]{2,3}([-_][a-z]{2,3})?([-_][a-z0-9]{1,8})?[-_]x[-_]", "");
+        name = name.replaceFirst("(?i)^[a-z]{2,3}[-_][a-z]{2,3}[-_]", "");
+        if (locale != null) {
+            name = name.replaceFirst("(?i)^" + locale.getLanguage() + "[-_]", "");
+        }
+        // How it is reached and what it is made with: "-local", "-network", "Neural"
+        name = name.replaceFirst("(?i)[-_](local|network|embedded|online|offline)$", "");
+        name = name.replaceFirst("Neural$", "");
+        // "AndrewMultilingual" reads as two words, "tpf" as a code
+        name = name.replaceAll("([a-z])([A-Z])", "$1 $2").replace('_', ' ').replace('-', ' ').trim();
+        if (name.matches("[a-z0-9]{1,4}")) {
+            name = name.toUpperCase(Locale.US);
+        }
+        if (name.isEmpty()) {
+            name = full;
+        }
+        name = Character.toUpperCase(name.charAt(0)) + name.substring(1);
+
+        if (locale != null && shown != null && !locale.getCountry().isEmpty() &&
+            !locale.getCountry().equals(shown.getCountry())) {
+            name += " · " + new Locale("", locale.getCountry()).getDisplayCountry();
+        }
+        try {
+            if (voice.isNetworkConnectionRequired()) {
+                name += " (" + c.getString(R.string.tts_voice_online) + ")";
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+        return name;
+    }
+
+    /** @return the voices of the given language, those of its country first if it names one. */
+    public static List<Voice> voicesOf(List<Voice> voices, Locale locale) {
+        final List<Voice> country = new ArrayList<Voice>();
+        final List<Voice> language = new ArrayList<Voice>();
+        if (locale == null) {
+            return country;
+        }
+        for (Voice voice : voices) {
+            final Locale l = normalize(voice.getLocale());
+            if (l == null || !l.getLanguage().equals(locale.getLanguage())) {
+                continue;
+            }
+            if (l.getCountry().equals(locale.getCountry())) {
+                country.add(voice);
+            } else {
+                language.add(voice);
+            }
+        }
+        return country.isEmpty() ? language : country;
+    }
+
+    /** @return a language's name in the reader's language, as "English (United States)". */
+    public static String displayName(Locale locale) {
+        if (locale == null) {
+            return UNKNOWN;
+        }
+        final String name = locale.getDisplayName();
+        if (TxtUtils.isEmpty(name)) {
+            return locale.toLanguageTag();
+        }
+        return Character.toUpperCase(name.charAt(0)) + name.substring(1);
+    }
+
+    private static Map<String, String> iso3Languages;
+    private static Map<String, String> iso3Countries;
+
+    /**
+     * Engines report a language in the legacy three-letter codes ("deu", "DEU") as often as in two:
+     * in two, the same language reads as the same, and java.util.Locale can name it.
+     */
+    static Locale normalize(Locale locale) {
+        if (locale == null || TxtUtils.isEmpty(locale.getLanguage())) {
+            return null;
+        }
+        synchronized (TTSEngine.class) {
+            if (iso3Languages == null) {
+                iso3Languages = new HashMap<String, String>();
+                for (String code : Locale.getISOLanguages()) {
+                    try {
+                        iso3Languages.put(new Locale(code).getISO3Language(), code);
+                    } catch (Exception ignored) {
+                    }
+                }
+                iso3Countries = new HashMap<String, String>();
+                for (String code : Locale.getISOCountries()) {
+                    try {
+                        iso3Countries.put(new Locale("", code).getISO3Country(), code);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        String language = locale.getLanguage();
+        if (language.length() == 3 && iso3Languages.containsKey(language)) {
+            language = iso3Languages.get(language);
+        }
+        String country = locale.getCountry();
+        if (country.length() == 3 && iso3Countries.containsKey(country)) {
+            country = iso3Countries.get(country);
+        }
+        return new Locale(language, country);
     }
 
     private static List<ResolveInfo> installedEngines(Context c) {
@@ -332,10 +761,12 @@ public class TTSEngine {
     }
 
     @TargetApi(Build.VERSION_CODES.ICE_CREAM_SANDWICH_MR1) public void stop(MediaSessionCompat mediaSessionCompat) {
-        if (mediaSessionCompat != null) {
-            mediaSessionCompat.setActive(false);
-        }
-        if (!AppState.get().allowOtherMusic) {
+        // Every way of stopping comes here - the reader stops it when it restarts for a setting -
+        // and a sentence left marked would look as if it were still being read
+        ReadingHighlight.clear();
+        // The media session is left active: a paused player keeps it, and switching it off
+        // even for a moment may hand the headphone buttons to another app's session
+        if (!AppState.get().mixWithOtherApps) {
             try {
 
                 TTSService.abandonAudioFocusCompat();
@@ -354,7 +785,11 @@ public class TTSEngine {
                 } else {
                     ttsEngine.setOnUtteranceCompletedListener(null);
                 }
-                ttsEngine.stop();
+                // An engine still connecting has been given nothing to say, and asking it to stop
+                // waits until it is connected
+                if (initialized) {
+                    ttsEngine.stop();
+                }
                 EventBus.getDefault()
                         .post(new TtsStatus());
             }
@@ -461,116 +896,6 @@ public class TTSEngine {
 
     }
 
-    public void speakToFile(final DocumentController controller, final ResultResponse<String> info, int from, int to) {
-        File dirFolder = new File(BookCSS.get().ttsSpeakPath, "TTS_" + controller.getCurrentBook()
-                                                                                 .getName());
-        if (!dirFolder.exists()) {
-            dirFolder.mkdirs();
-        }
-        if (!dirFolder.exists()) {
-            info.onResultRecive(controller.getActivity()
-                                          .getString(R.string.file_not_found) + " " + dirFolder.getPath());
-            return;
-        }
-
-        String path = dirFolder.getPath();
-        speakToFile(controller, from - 1, path, info, from - 1, to);
-    }
-
-    public void speakToFile(final DocumentController controller, final int page, final String folder,
-                            final ResultResponse<String> info, int from, int to) {
-        LOG.d("speakToFile", page, controller.getPageCount());
-        if (ttsEngine == null) {
-            LOG.d("TTS is null");
-            if (controller != null && controller.getActivity() != null) {
-                Toast.makeText(controller.getActivity(), R.string.msg_unexpected_error, Toast.LENGTH_SHORT)
-                     .show();
-            }
-            return;
-        }
-
-        ttsEngine.setPitch(AppState.get().ttsPitch);
-        ttsEngine.setSpeechRate(AppState.get().ttsSpeed);
-
-        if (page >= to || !TempHolder.isRecordTTS) {
-            LOG.d("speakToFile finish", page, controller.getPageCount());
-            info.onResultRecive((controller.getActivity()
-                                           .getString(R.string.success)));
-            TempHolder.isRecordTTS = false;
-            return;
-        }
-
-        info.onResultRecive((page + 1) + " / " + to);
-
-        DecimalFormat df = new DecimalFormat("0000");
-        String pageName = "page-" + df.format(page + 1);
-        final String wav = new File(folder, pageName + WAV).getPath();
-        String fileText = controller.getTextForPage(page);
-        controller.recyclePage(page);
-
-        LOG.d("synthesizeToFile", fileText);
-        if (TxtUtils.isEmpty(fileText)) {
-            speakToFile(controller, page + 1, folder, info, from, to);
-        } else {
-
-            if (fileText.length() > 3950) {
-                fileText =
-                        TxtUtils.substringSmart(fileText, 3950) + " " + controller.getString(R.string.text_is_too_long);
-                LOG.d("Text-too-long", page);
-            }
-
-            ttsEngine.synthesizeToFile(fileText, map, wav);
-
-            TTSEngine.get()
-                     .getTTS()
-                     .setOnUtteranceCompletedListener(new OnUtteranceCompletedListener() {
-
-                         @Override public void onUtteranceCompleted(String utteranceId) {
-                             LOG.d("speakToFile onUtteranceCompleted", page, controller.getPageCount());
-
-                             if (AppState.get().isConvertToMp3) {
-                                 try {
-                                     File file = new File(wav);
-                                     Lame lame = new Lame();
-
-                                     InputStream input = new BufferedInputStream(new FileInputStream(file));
-                                     input.mark(44);
-                                     int bitrate = MobiParserIS.asInt_LITTLE_ENDIAN(input, 24, 4);
-                                     LOG.d("bitrate", bitrate);
-                                     input.close();
-                                     input = new FileInputStream(file);
-
-                                     byte[] bytes = IOUtils.toByteArray(input);
-
-                                     short[] shorts = new short[bytes.length / 2];
-                                     ByteBuffer.wrap(bytes)
-                                               .order(ByteOrder.LITTLE_ENDIAN)
-                                               .asShortBuffer()
-                                               .get(shorts);
-
-                                     lame.open(1, bitrate, 128, 4);
-                                     byte[] res = lame.encode(shorts, 44, shorts.length);
-                                     lame.close();
-                                     File toFile = new File(wav.replace(".wav", ".mp3"));
-                                     toFile.delete();
-                                     IO.copyFile(new ByteArrayInputStream(res), toFile);
-                                     input.close();
-                                     file.delete();
-
-                                 } catch (Exception e) {
-                                     LOG.e(e);
-                                 }
-                             }
-                             //lame.encode();
-
-                             speakToFile(controller, page + 1, folder, info, from, to);
-                         }
-
-                     });
-        }
-
-    }
-
     public boolean isTempPausing() {
         if (AppState.get().isEnableAccessibility) {
             return true;
@@ -583,15 +908,14 @@ public class TTSEngine {
             return false;
         }
         if (isMp3()) {
-            return mp != null && mp.isPlaying();
+            final MediaPlayer player = mp;
+            return player != null && (mpPrepared ? mp3Started && !mp3PausedForFocus : mpStartWhenPrepared);
         }
 
-        synchronized (helpObject) {
-            if (ttsEngine == null) {
-                return false;
-            }
-            return ttsEngine != null && ttsEngine.isSpeaking();
-        }
+        // Asked all the time on the main thread. An engine still connecting speaks nothing yet,
+        // and asking it would wait until it is connected (ANR, 10.2.51)
+        final TextToSpeech engine = ttsEngine;
+        return engine != null && initialized && engine.isSpeaking();
     }
 
     public boolean hasNoEngines() {
@@ -662,23 +986,63 @@ public class TTSEngine {
 
     public void loadMP3(String ttsPlayMp3Path, final boolean play) {
         LOG.d("loadMP3-", ttsPlayMp3Path);
-        if (TxtUtils.isEmpty(ttsPlayMp3Path) || !new File(ttsPlayMp3Path).isFile()) {
+        final boolean stream = StreamPlaylist.isStream(ttsPlayMp3Path);
+        if (TxtUtils.isEmpty(ttsPlayMp3Path) || (!stream && !new File(ttsPlayMp3Path).isFile())) {
             LOG.d("loadMP3-skip mp3");
             return;
         }
         try {
             mp3Destroy();
-            mp = new MediaPlayer();
-            mp.setDataSource(ttsPlayMp3Path);
-            mp.prepare();
-            mp.setOnCompletionListener(new OnCompletionListener() {
+            final MediaPlayer player = new MediaPlayer();
+            mp = player;
+            mpPrepared = false;
+            mpStartWhenPrepared = play;
+            player.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                                                               .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                                               .build());
+            player.setDataSource(ttsPlayMp3Path);
+            player.setOnCompletionListener(new OnCompletionListener() {
 
                 @Override public void onCompletion(MediaPlayer mp) {
+                    mp3Started = false;
                     mp.pause();
+                    abandonMp3Focus();
                 }
             });
-            if (play) {
-                mp.start();
+            if (stream) {
+                // the screen may go off while it plays: the player keeps the device awake for it
+                player.setWakeMode(LibreraApp.context, PowerManager.PARTIAL_WAKE_LOCK);
+                player.setOnPreparedListener(prepared -> {
+                    if (prepared != mp) {
+                        return; // another stream was chosen meanwhile
+                    }
+                    mpPrepared = true;
+                    LOG.d("stream prepared", ttsPlayMp3Path, mpStartWhenPrepared);
+                    if (mpStartWhenPrepared) {
+                        mpStartWhenPrepared = false;
+                        startMp3();
+                    }
+                    EventBus.getDefault().post(new TtsStatus());
+                    TTSNotification.showLast();
+                });
+                player.setOnErrorListener((failed, what, extra) -> {
+                    LOG.d("stream error", what, extra, ttsPlayMp3Path);
+                    if (failed == mp) {
+                        mpStartWhenPrepared = false;
+                        mp3Started = false;
+                        abandonMp3Focus();
+                        EventBus.getDefault().post(new TtsStatus());
+                    }
+                    return true;
+                });
+                player.prepareAsync();
+            } else {
+                player.prepare();
+                mpPrepared = true;
+                mpStartWhenPrepared = false;
+                if (play) {
+                    startMp3();
+                }
             }
 
             mTimer = new Timer();
@@ -686,7 +1050,10 @@ public class TTSEngine {
             mTimer.schedule(new TimerTask() {
 
                 @Override public void run() {
-                    AppState.get().mp3seek = mp.getCurrentPosition();
+                    final MediaPlayer current = mp;
+                    if (current != null && mpPrepared && !isStream()) {
+                        AppState.get().mp3seek = current.getCurrentPosition();
+                    }
                     //LOG.d("Run timer-task");
                     EventBus.getDefault()
                             .post(new TtsStatus());
@@ -704,11 +1071,28 @@ public class TTSEngine {
         return mp;
     }
 
+    /** Whether the player can be asked its position and length: loaded, and not a stream. */
+    public boolean isMp3Seekable() {
+        return mp != null && mpPrepared && !isStream();
+    }
+
     public void mp3Destroy() {
-        if (mp != null) {
-            mp.stop();
-            mp.reset();
+        abandonMp3Focus();
+        final MediaPlayer player = mp;
+        mpStartWhenPrepared = false;
+        mp3Started = false;
+        if (player != null) {
             mp = null;
+            try {
+                if (mpPrepared) {
+                    player.stop();
+                }
+            } catch (IllegalStateException e) {
+                LOG.e(e);
+            }
+            mpPrepared = false;
+            player.reset();
+            player.release();
             if (mTimer != null) {
                 mTimer.purge();
                 mTimer.cancel();
@@ -719,13 +1103,69 @@ public class TTSEngine {
     }
 
     public void mp3Next() {
-        int seek = mp.getCurrentPosition();
-        mp.seekTo(seek + 5 * 1000);
+        mp3Step(1);
     }
 
     public void mp3Prev() {
-        int seek = mp.getCurrentPosition();
-        mp.seekTo(seek - 5 * 1000);
+        mp3Step(-1);
+    }
+
+    /** Five seconds on or back in a file; the next or the previous station of a stream. */
+    private void mp3Step(int step) {
+        if (isStream()) {
+            final StreamPlaylist.Entry entry = StreamPlaylist.neighbour(BookCSS.get().mp3BookPathGet(), step);
+            if (entry != null) {
+                playStream(entry);
+            }
+            return;
+        }
+        final MediaPlayer player = mp;
+        if (player != null && mpPrepared) {
+            player.seekTo(player.getCurrentPosition() + step * 5 * 1000);
+        }
+    }
+
+    /** Plays a station of the internet radio in the audio player. */
+    public void playStream(StreamPlaylist.Entry entry) {
+        StreamPlaylist.playing(entry);
+        BookCSS.get().mp3BookPath(entry.url);
+        AppState.get().mp3seek = 0;
+        loadMP3(entry.url, true);
+        EventBus.getDefault().post(new TtsStatus());
+        TTSNotification.showLast();
+    }
+
+    /** Whether the audio player plays a stream from the network rather than a file. */
+    public boolean isStream() {
+        return StreamPlaylist.isStream(BookCSS.get().mp3BookPathGet());
+    }
+
+    /** Plays the audio file or the radio, never pauses it; false when TTS speaks instead. */
+    public boolean isMp3Play() {
+        if (!isMp3()) {
+            return false;
+        }
+        if (mp == null) {
+            loadMP3(BookCSS.get().mp3BookPathGet());
+        }
+        if (mp == null) {
+            return false;
+        }
+        if (!isPlaying()) {
+            startMp3();
+        }
+        TTSNotification.showLast();
+        return true;
+    }
+
+    /** Pauses the audio file or the radio, never plays it; false when TTS speaks instead. */
+    public boolean isMp3Pause() {
+        if (!isMp3()) {
+            return false;
+        }
+        pauseMp3();
+        TTSNotification.showLast();
+        return true;
     }
 
     public boolean isMp3PlayPause() {
@@ -737,10 +1177,10 @@ public class TTSEngine {
             if (mp == null) {
                 return false;
             }
-            if (mp.isPlaying()) {
-                mp.pause();
+            if (isPlaying()) {
+                pauseMp3();
             } else {
-                mp.start();
+                startMp3();
             }
             TTSNotification.showLast();
             return true;
@@ -750,13 +1190,137 @@ public class TTSEngine {
 
     public void playMp3() {
         if (mp != null) {
-            mp.start();
+            startMp3();
         }
     }
 
     public void pauseMp3() {
-        if (mp != null) {
+        mpStartWhenPrepared = false;
+        mp3Started = false;
+        if (mp != null && mpPrepared) {
             mp.pause();
+        }
+        abandonMp3Focus();
+    }
+
+    // Unless it is to mix with other apps, the audio file player takes the sound the way a music
+    // player does: other apps pause while it plays, and it pauses for a call or for music another
+    // app starts - and plays on after a call, or quietly under a notification.
+    private Object mp3FocusRequest;
+    private boolean mp3HasFocus;
+    private boolean mp3PausedForFocus;
+
+    private final AudioManager.OnAudioFocusChangeListener mp3FocusListener = focusChange -> {
+        LOG.d("mp3 onAudioFocusChange", focusChange);
+        if (mp == null) {
+            return;
+        }
+        try {
+            if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+                mp.setVolume(1f, 1f);
+                if (mp3PausedForFocus) {
+                    mp3PausedForFocus = false;
+                    mp.start();
+                }
+            } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                mp.setVolume(0.2f, 0.2f);
+            } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                if (mp3Started) {
+                    mp3PausedForFocus = true;
+                    mp.pause();
+                }
+            } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+                // Another player has it for good: stop, and leave it to the reader to start again
+                mp3PausedForFocus = false;
+                pauseMp3();
+            }
+            EventBus.getDefault().post(new TtsStatus());
+            TTSNotification.showLast();
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+    };
+
+    private void startMp3() {
+        if (mp == null) {
+            return;
+        }
+        if (!mpPrepared) {
+            mpStartWhenPrepared = true; // starts once the stream is ready
+            return;
+        }
+        mp3PausedForFocus = false;
+        if (!AppState.get().mixWithOtherApps && !requestMp3Focus()) {
+            LOG.d("mp3 audio focus refused");
+            return;
+        }
+        mp.setVolume(1f, 1f);
+        mp.start();
+        mp3Started = true;
+    }
+
+    private boolean requestMp3Focus() {
+        if (mp3HasFocus) {
+            return true;
+        }
+        try {
+            final AudioManager am = (AudioManager) LibreraApp.context.getSystemService(Context.AUDIO_SERVICE);
+            final int result;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (mp3FocusRequest == null) {
+                    mp3FocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                            .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                                                                             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                                                             .build())
+                            .setOnAudioFocusChangeListener(mp3FocusListener)
+                            .build();
+                }
+                result = am.requestAudioFocus((AudioFocusRequest) mp3FocusRequest);
+            } else {
+                result = am.requestAudioFocus(mp3FocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+            }
+            mp3HasFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        } catch (Exception e) {
+            LOG.e(e);
+            // Better to play along with the others than not to play at all
+            return true;
+        }
+        return mp3HasFocus;
+    }
+
+    private void abandonMp3Focus() {
+        mp3PausedForFocus = false;
+        if (!mp3HasFocus) {
+            return;
+        }
+        mp3HasFocus = false;
+        try {
+            final AudioManager am = (AudioManager) LibreraApp.context.getSystemService(Context.AUDIO_SERVICE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                am.abandonAudioFocusRequest((AudioFocusRequest) mp3FocusRequest);
+            } else {
+                am.abandonAudioFocus(mp3FocusListener);
+            }
+        } catch (Exception e) {
+            LOG.e(e);
+        }
+    }
+
+    /** The mix setting changed: give the sound back now, or take it for a file playing. */
+    public void mixChanged() {
+        if (AppState.get().mixWithOtherApps) {
+            // the voice too: it takes the sound again only when reading starts with this off
+            try {
+                TTSService.abandonAudioFocusCompat();
+            } catch (Exception e) {
+                LOG.e(e);
+            }
+            abandonMp3Focus();
+            if (mp != null) {
+                mp.setVolume(1f, 1f);
+            }
+        } else if (mp != null && mpPrepared && mp3Started) {
+            requestMp3Focus();
         }
     }
 
@@ -766,7 +1330,7 @@ public class TTSEngine {
     }
 
     public void seekTo(int i) {
-        if (mp != null) {
+        if (mp != null && mpPrepared && !isStream()) {
             mp.seekTo(i);
         }
 

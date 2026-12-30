@@ -3,6 +3,7 @@ package com.foobnix.pdf.info;
 import android.annotation.SuppressLint;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.PorterDuff.Mode;
@@ -137,6 +138,13 @@ public class TintUtil {
             color = ((ColorDrawable) current).getColor();
         } else if (current instanceof GradientDrawable && ((GradientDrawable) current).getColor() != null) {
             color = ((GradientDrawable) current).getColor().getDefaultColor();
+        } else if (current instanceof LayerDrawable && !(current instanceof android.graphics.drawable.RippleDrawable)
+                && ((LayerDrawable) current).getNumberOfLayers() > 0) {
+            // A bar on Ink is its fill with a rule laid over one edge (setReaderBar): the fill
+            // at the bottom is the surface. Passed over, the marks took the colour of the window
+            // behind the bar - black in night mode - and went white on the white bar. A ripple's
+            // first layer is only its mask, and is not looked into.
+            return paintedColor(((LayerDrawable) current).getDrawable(0));
         }
         return color == null || Color.alpha(color) == 0 ? null : color;
     }
@@ -370,6 +378,10 @@ public class TintUtil {
         if (row.getOrientation() != LinearLayout.HORIZONTAL || row.getChildCount() != 2) {
             return;
         }
+        // A row that sizes its word and its value itself (the TTS dialog's voice rows)
+        if ("keep_widths".equals(row.getTag())) {
+            return;
+        }
         View label = row.getChildAt(0) == button ? row.getChildAt(1) : row.getChildAt(0);
         if (!(label instanceof TextView) || "textLink".equals(label.getTag())) {
             return;
@@ -459,6 +471,42 @@ public class TintUtil {
      * A colour to pick from, drawn as a chip with a small round and a hairline round it, so a
      * swatch close to the colour of the sheet behind it still reads as a swatch.
      */
+    /**
+     * The colour in use ticked over its swatch - white on a dark one, black on a light one -
+     * as the pen's is in the drawing panel; or the tick taken off.
+     */
+    public static void markInUse(View swatch, boolean inUse, boolean dark) {
+        if (swatch == null) {
+            return;
+        }
+        if (!inUse) {
+            swatch.setForeground(null);
+            return;
+        }
+        final Drawable check = ContextCompat.getDrawable(swatch.getContext(), R.drawable.glyphicons_239_check).mutate();
+        check.setTint(dark ? Color.WHITE : Color.BLACK);
+        swatch.setForeground(new InsetDrawable(check, Dips.dpToPx(7)));
+    }
+
+    /**
+     * The colour in use underlined at the foot of its swatch, in the colour given: it leaves
+     * the name a swatch may carry readable, where a tick would stand over it; or taken off.
+     */
+    public static void underlineInUse(View swatch, boolean inUse, int color) {
+        if (swatch == null) {
+            return;
+        }
+        if (!inUse) {
+            swatch.setForeground(null);
+            return;
+        }
+        final GradientDrawable bar = new GradientDrawable();
+        bar.setColor(color);
+        bar.setCornerRadius(Dips.dpToPx(2));
+        // The swatches are 30dp square: a bar 3dp thick, 4dp up from the foot
+        swatch.setForeground(new InsetDrawable(bar, Dips.dpToPx(8), Dips.dpToPx(23), Dips.dpToPx(8), Dips.dpToPx(4)));
+    }
+
     public static void setColorSwatch(View swatch, int color) {
         if (swatch == null) {
             return;
@@ -683,6 +731,74 @@ public class TintUtil {
         return img;
     }
 
+    public static boolean isInk() {
+        return AppState.get().appTheme == AppState.THEME_INK;
+    }
+
+    /** On Ink, menus, drop-downs and dialogs open without animating: see InkNoAnimations. */
+    public static void applyInkTheme(android.app.Activity a) {
+        if (isInk()) {
+            a.getTheme().applyStyle(R.style.InkNoAnimations, true);
+        }
+    }
+
+    /**
+     * The colour the reader's panels - bars, docked panels, the loading sheet - are filled
+     * with: the theme's, or paper white on Ink, where the bars are drawn black on white.
+     */
+    public static int readerPanelColor() {
+        return isInk() ? Color.WHITE : color;
+    }
+
+    /**
+     * On Ink, the marks and words set white on the panels - most by the buttonWhite style -
+     * are drawn black, as the panel under them is white there. A picture such as the book's
+     * cover is left as it is, and so is a mark in a colour of its own (a lock lit yellow).
+     */
+    public static void inkChrome(View root) {
+        if (root == null || !isInk()) {
+            return;
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) root;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                inkChrome(group.getChildAt(i));
+            }
+        } else if (root instanceof ImageView) {
+            ImageView image = (ImageView) root;
+            Drawable d = image.getDrawable();
+            if (d == null || d instanceof BitmapDrawable || d instanceof android.graphics.drawable.TransitionDrawable) {
+                return;
+            }
+            ColorStateList tint = ImageViewCompat.getImageTintList(image);
+            if (tint == null || isLightInk(tint.getDefaultColor())) {
+                ImageViewCompat.setImageTintList(image, ColorStateList.valueOf(Color.BLACK));
+            }
+        } else if (root instanceof TextView) {
+            TextView text = (TextView) root;
+            if (isLightInk(text.getCurrentTextColor())) {
+                text.setTextColor(Color.BLACK);
+            }
+            for (Drawable d : text.getCompoundDrawablesRelative()) {
+                if (d != null) {
+                    d.mutate().setTint(Color.BLACK);
+                }
+            }
+        }
+    }
+
+    private static boolean isLightInk(int c) {
+        return Color.alpha(c) > 0 && ColorUtils.calculateLuminance(c) > 0.6;
+    }
+
+    /**
+     * How much the library's chrome lets the page show through: a little, or not at all on
+     * Ink, where a see-through panel is only grey smudge on e-paper.
+     */
+    public static int panelAlpha() {
+        return AppState.get().appTheme == AppState.THEME_INK ? 255 : AppsConfig.APP_TRANSPARENCY;
+    }
+
     public static ImageView setTintImageNoAlpha(ImageView img, int color) {
         //img.setColorFilter(color, Mode.SRC_ATOP);
         ImageViewCompat.setImageTintList(img, ColorStateList.valueOf(color));
@@ -699,12 +815,62 @@ public class TintUtil {
 
     @SuppressLint("NewApi")
     public static void setTintBgSimple(View txtView, int alpha) {
-        ColorDrawable colorDrawable = new ColorDrawable(color);
+        ColorDrawable colorDrawable = new ColorDrawable(readerPanelColor());
         colorDrawable.setAlpha(alpha);
         if (Build.VERSION.SDK_INT >= 16) {
             txtView.setBackground(colorDrawable.getCurrent());
         } else {
             txtView.setBackground(colorDrawable);
+        }
+        inkChrome(txtView);
+    }
+
+    /**
+     * A reader's bar: filled as {@link #setTintBgSimple(View, int)}, and on Ink ruled off from
+     * the page by a black line along the edge that faces it - the foot of the top bar, the
+     * head of the bottom one - as white bars on white paper would otherwise run into the page.
+     */
+    public static void setReaderBar(View bar, int alpha, boolean top) {
+        if (bar == null) {
+            return;
+        }
+        setTintBgSimple(bar, alpha);
+        ruleRoom(bar, top, isInk() ? Dips.DP_4 : 0);
+        if (!isInk()) {
+            return;
+        }
+        ColorDrawable fill = new ColorDrawable(readerPanelColor());
+        fill.setAlpha(alpha);
+        ColorDrawable rule = new ColorDrawable(Color.BLACK);
+        LayerDrawable layers = new LayerDrawable(new Drawable[]{fill, rule});
+        layers.setLayerGravity(1, (top ? Gravity.BOTTOM : Gravity.TOP) | Gravity.FILL_HORIZONTAL);
+        layers.setLayerHeight(1, Math.max(1, Dips.DP_1));
+        bar.setBackground(layers);
+    }
+
+    /**
+     * Room between a bar's buttons and the rule on its edge, so a ringed button does not sit
+     * on the line. Kept in the padding the bar is given back under the system's bars too.
+     */
+    private static void ruleRoom(View bar, boolean top, int pad) {
+        Object done = bar.getTag(R.id.inkRulePad);
+        int delta = pad - (done instanceof Integer ? (Integer) done : 0);
+        if (delta == 0) {
+            return;
+        }
+        bar.setTag(R.id.inkRulePad, pad);
+        if (top) {
+            bar.setPadding(bar.getPaddingLeft(), bar.getPaddingTop(), bar.getPaddingRight(), bar.getPaddingBottom() + delta);
+        } else {
+            bar.setPadding(bar.getPaddingLeft(), bar.getPaddingTop() + delta, bar.getPaddingRight(), bar.getPaddingBottom());
+        }
+        Object base = bar.getTag(R.id.basePadding);
+        if (base instanceof android.graphics.Rect) {
+            if (top) {
+                ((android.graphics.Rect) base).bottom += delta;
+            } else {
+                ((android.graphics.Rect) base).top += delta;
+            }
         }
     }
 

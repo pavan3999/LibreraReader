@@ -15,7 +15,7 @@ import com.foobnix.android.utils.Apps;
 import com.foobnix.android.utils.Intents;
 import com.foobnix.android.utils.LOG;
 import com.foobnix.android.utils.ResultResponse;
-import com.foobnix.android.utils.Safe;
+import com.foobnix.android.utils.Views;
 import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.dao2.FileMeta;
 import com.foobnix.ext.CacheZipUtils;
@@ -134,8 +134,12 @@ public class ViewerActivityController extends ActionController<VerticalViewActiv
             m_fileName = filePath;
             codecType = BookType.getByUri(m_fileName);
 
-            FileMeta meta = FileMetaCore.createMetaIfNeed(m_fileName, false);
-            title = meta.getTitle();
+            if (FileMetaCore.isMetaLater(m_fileName)) {
+                title = null;
+                readMetaLater(m_fileName);
+            } else {
+                title = FileMetaCore.createMetaIfNeed(m_fileName, false).getTitle();
+            }
             if (TxtUtils.isEmpty(title)) {
                 title = ExtUtils.getFileName(m_fileName);
             }
@@ -174,6 +178,20 @@ public class ViewerActivityController extends ActionController<VerticalViewActiv
         }
         wrapperControlls.updateUI();
 
+    }
+
+    /** The book is called by its file's name until its own is read. */
+    private void readMetaLater(final String path) {
+        new Thread(() -> {
+            final String found = FileMetaCore.createMetaIfNeed(path, false).getTitle();
+            Views.handler.post(() -> {
+                if (TxtUtils.isNotEmpty(found) && !Apps.isDestroyedActivity(getActivity())) {
+                    title = found;
+                    wrapperControlls.setTitle(found);
+                    wrapperControlls.updateUI();
+                }
+            });
+        }, "@T BookMeta").start();
     }
 
     public void afterPostCreate() {
@@ -353,6 +371,7 @@ public class ViewerActivityController extends ActionController<VerticalViewActiv
 
         wrapperControlls.setTitle(title);
         controller.setTitle(title);
+        controller.syncTtsPlace();
 
     }
 
@@ -529,7 +548,7 @@ public class ViewerActivityController extends ActionController<VerticalViewActiv
 
     public void closeActivityFinal(final Runnable action) {
 
-        Safe.run(new Runnable() {
+        Views.handler.post(new Runnable() {
 
             @Override public void run() {
 

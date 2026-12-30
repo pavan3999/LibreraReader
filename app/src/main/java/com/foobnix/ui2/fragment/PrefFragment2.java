@@ -3,6 +3,10 @@ package com.foobnix.ui2.fragment;
 import static com.foobnix.pdf.info.view.confline.ConfAction.of;
 
 import android.content.res.ColorStateList;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.method.LinkMovementMethod;
+import android.text.style.ClickableSpan;
 import android.widget.ProgressBar;
 import android.annotation.SuppressLint;
 import android.app.AlertDialog;
@@ -44,6 +48,7 @@ import android.widget.CompoundButton.OnCheckedChangeListener;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.text.TextUtils;
+import android.graphics.drawable.GradientDrawable;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ScrollView;
@@ -80,6 +85,8 @@ import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.android.utils.Views;
 import com.foobnix.dao2.FileMeta;
 import com.foobnix.drive.GFile;
+import com.foobnix.drive.webdav.WebDavAccount;
+import com.foobnix.drive.webdav.WebDavDialog;
 import com.foobnix.drive.GoogleAuth;
 import com.foobnix.ext.CacheZipUtils;
 import com.foobnix.model.AppProfile;
@@ -93,6 +100,8 @@ import com.foobnix.pdf.info.BookmarksData;
 import com.foobnix.pdf.info.Clouds;
 import com.foobnix.pdf.info.ExtUtils;
 import com.foobnix.pdf.info.Engines;
+import com.foobnix.pdf.info.EpubEngineMenu;
+import com.foobnix.pdf.info.PdfEngineMenu;
 import com.foobnix.pdf.info.IMG;
 import com.foobnix.pdf.info.PasswordDialog;
 import com.foobnix.pdf.info.R;
@@ -118,6 +127,7 @@ import com.foobnix.pdf.info.widget.ShareDialog;
 import com.foobnix.pdf.info.wrapper.DocumentController;
 import com.foobnix.pdf.info.wrapper.PasswordState;
 import com.foobnix.pdf.info.wrapper.UITab;
+import com.foobnix.pdf.info.wrapper.MagicHelper;
 import com.foobnix.pdf.search.activity.msg.GDriveSycnEvent;
 import com.foobnix.pdf.search.activity.msg.MessageSync;
 import com.foobnix.sys.ImageExtractor;
@@ -133,14 +143,14 @@ import com.google.android.ump.FormError;
 import com.google.android.ump.UserMessagingPlatform;
 import com.jmedeisis.draglinearlayout.DragLinearLayout;
 
-import org.ebookdroid.droids.foliate.codec.FoliateContext;
-import org.ebookdroid.droids.pdfium.codec.PdfiumContext;
 import org.greenrobot.eventbus.Subscribe;
+import org.ebookdroid.droids.foliate.codec.FoliateContext;
 import org.greenrobot.eventbus.ThreadMode;
 
 import java.io.File;
 import java.text.DateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
@@ -150,11 +160,12 @@ public class PrefFragment2 extends UIFragment {
             new Pair<>(R.string.preferences, R.drawable.glyphicons_5_settings);
 
     private static final String WWW_SITE = "https://librera.app/librera-reader/";
+    private static final String WWW_CHANGELOG = WWW_SITE + "changelog/";
     private static final String WWW_BETA_SITE = "http://beta.librera.mobi";
     private static final String WWW_WIKI_SITE = "https://librera.mobi/faq";
-    View section1, section2, section3, section4, section5, section6, section7, section8, section9, panelRecent, overlay,
+    View section1, section2, section3, section4, section5, section6, section7, section8, section9, panelRecent,
             statusBarHack;
-    TextView singIn, syncInfo, syncInfo2, syncHeader, syncNow;
+    TextView singIn, syncInfo, syncInfo2, syncHeader, syncNow, syncLibrary;
     ProgressBar syncProgress;
     CheckBox isEnableSync, isSyncPullToRefresh;
     private TextView curBrightness, themeColor, profileLetter;
@@ -232,22 +243,25 @@ public class PrefFragment2 extends UIFragment {
         paintLinkButtons(inflate);
         paintLibreraXBlock(inflate);
         paintLibraryFolders();
+        // its links are spans, which the pass over the screen's views does not reach
+        final TextView notice = inflate.findViewById(R.id.updateToNewApp);
+        if (notice != null && getActivity() != null) {
+            notice.setLinkTextColor(TxtUtils.getLinkTextColor(getActivity()));
+        }
 
     }
 
     /**
-     * The library folders drawn again in the colours now picked: Update is filled in the theme
-     * colour, the cards' marks and the folders' rounds in the link colour, and neither is part of
-     * the panel's own colour pass.
+     * The library folders drawn again in the colours now picked: Update as a ringed button, the
+     * add buttons' marks and the folders' rounds in the link colour, none of them part of the
+     * panel's own colour pass.
      */
     private void paintLibraryFolders() {
         if (inflate == null || getActivity() == null) {
             return;
         }
         View update = inflate.findViewById(R.id.onUpdateLibrary);
-        if (update instanceof TextView) {
-            PrefDialogs.asFilledButton((TextView) update);
-        }
+        asButton(update);
         if (inflate.findViewById(R.id.addLibraryFolder) != null) {
             PrefDialogs.tintAddCards(inflate, TxtUtils.getLinkTextColor(getActivity()));
         }
@@ -264,13 +278,13 @@ public class PrefFragment2 extends UIFragment {
             asButton(singIn);
             singIn.setOnClickListener(new OnClickListener() {
                 @Override public void onClick(View v) {
-                    GFile.init(getActivity());
+                    WebDavDialog.chooseAndSignIn(getActivity());
                     updateSyncInfo(null);
                 }
             });
         } else {
             syncInfo.setVisibility(View.VISIBLE);
-            syncInfo.setText(gdriveInfo);
+            syncInfo.setText(GFile.getAccountInfo(getActivity()));
             singIn.setText(R.string.sign_out);
             asButton(singIn);
 
@@ -279,24 +293,32 @@ public class PrefFragment2 extends UIFragment {
                     AppSP.get().isEnableSync = false;
                     AppSP.get().syncRootID = "";
                     AppSP.get().syncTime = 0;
-                    GFile.logout(getActivity());
+                    WebDavDialog.signOut(getActivity());
                     updateSyncInfo(null);
                 }
             });
         }
 
         isEnableSync.setChecked(AppSP.get().isEnableSync);
+        syncHeader.setText(WebDavAccount.isActive(getActivity())
+                           ? getString(R.string.sync) + " (" + WebDavDialog.NEXTCLOUD_WEBDAV + ")"
+                           : getString(R.string.sync_google_drive));
         onSync(null);
         updateSyncNow();
 
     }
 
-    // The sync-now button stands only while an account is signed in.
+    // The sync-now button: syncs when an account is signed in, signs in when none is.
     private void updateSyncNow() {
+        if (syncLibrary != null) {
+            // Always there, beside Update: signed out it signs in, sync off it turns it on
+            syncLibrary.setVisibility(View.VISIBLE);
+        }
         if (syncNow == null || getActivity() == null) {
             return;
         }
-        syncNow.setVisibility(TxtUtils.isNotEmpty(GFile.getDisplayInfo(getActivity())) ? View.VISIBLE : View.GONE);
+        // Shown signed out too: there it signs in, which is the first step of a sync
+        syncNow.setVisibility(View.VISIBLE);
     }
 
     @Subscribe(threadMode = ThreadMode.MAIN) public void onSync(MessageSync msg) {
@@ -323,7 +345,6 @@ public class PrefFragment2 extends UIFragment {
         } else {
             syncInfo2.setText("");
             syncInfo2.setVisibility(View.GONE);
-            syncHeader.setText(R.string.sync_google_drive);
 
         }
 
@@ -331,7 +352,7 @@ public class PrefFragment2 extends UIFragment {
         // says so as it is sent; before any message has come, the saved status does.
         if (syncProgress != null) {
             boolean running = msg != null ? msg.state == MessageSync.STATE_VISIBLE
-                                          : AppSP.get().syncTimeStatus == MessageSync.STATE_VISIBLE;
+                                          : com.foobnix.work.SynctornizatoinWorker.isRunning;
             syncProgress.setVisibility(running ? View.VISIBLE : View.GONE);
         }
     }
@@ -350,10 +371,17 @@ public class PrefFragment2 extends UIFragment {
         inflate.findViewById(R.id.syncStatus)
                .setOnClickListener(v -> Dialogs.showSyncLOGDialog(getActivity()));
         syncHeader = inflate.findViewById(R.id.syncHeader);
+        TintUtil.asLinkButton(syncInfo2);
         syncNow = inflate.findViewById(R.id.syncNow);
+        TintUtil.asLinkButton(syncNow);
         // A sync by hand. With sync switched off the service does nothing, so the button
         // switches it on through its own box, whose listener starts the first run.
         syncNow.setOnClickListener(v -> {
+            if (TxtUtils.isEmpty(GFile.getDisplayInfo(getActivity()))) {
+                // Signed out: the sign-in, which turns the sync on and runs it
+                WebDavDialog.chooseAndSignIn(getActivity());
+                return;
+            }
             if (!AppSP.get().isEnableSync) {
                 isEnableSync.setChecked(true);
             } else {
@@ -368,9 +396,10 @@ public class PrefFragment2 extends UIFragment {
         isEnableSync.setChecked(AppSP.get().isEnableSync);
         isEnableSync.setOnCheckedChangeListener((buttonView, isChecked) -> {
             AppSP.get().isEnableSync = isChecked;
+            updateSyncNow();
             if (isChecked && getActivity() != null) {
-                if (!GoogleAuth.isAuthorized(getActivity())) {
-                    GFile.init(getActivity());
+                if (!GFile.isSignedIn(getActivity())) {
+                    WebDavDialog.chooseAndSignIn(getActivity());
                 } else {
                     GFile.runSyncService(getActivity());
                 }
@@ -402,8 +431,8 @@ public class PrefFragment2 extends UIFragment {
 
         section8 = inflate.findViewById(R.id.section8);
 
-        inflate.findViewById(R.id.sectionSync)
-               .setVisibility(AppsConfig.IS_FDROID ? View.GONE : View.VISIBLE);
+        // Shown in builds without Google Play services too: they sync over WebDAV
+        inflate.findViewById(R.id.sectionSync).setVisibility(View.VISIBLE);
         //inflate.findViewById(R.id.sectionSync).setVisibility(View.GONE);//TODO GDIVE need to fix
 
         section9 = inflate.findViewById(R.id.section9);
@@ -447,10 +476,6 @@ public class PrefFragment2 extends UIFragment {
 //                    if (tab == UITab.GoogleDrive2Fragment) {//SKIP for all
 //                        continue;
 //                    }
-
-                    if (AppsConfig.IS_FDROID && tab == UITab.GoogleDrive2Fragment) {
-                        continue;
-                    }
 
                     View library = LayoutInflater.from(getActivity())
                                                  .inflate(R.layout.item_tab_line, null, false);
@@ -678,6 +703,8 @@ public class PrefFragment2 extends UIFragment {
             if (Dips.isEInk()) {
                 version += " INK";
             }
+            version += " W:" + FoliateContext.webViewVersion().split("\\.")[0];
+            final String versionTitle = version;
             if (AppsConfig.IS_LOG) {
                 version += "\n MODEL: " + Build.MODEL;
                 version += "\n BRAND: " + Build.BRAND;
@@ -694,7 +721,7 @@ public class PrefFragment2 extends UIFragment {
             ((TextView) inflate.findViewById(R.id.pVersion)).setText(
                     String.format("%s: %s", getString(R.string.version), version));
             ((TextView) inflate.findViewById(R.id.section6)).setText(
-                    String.format("%s: %s %s %s", Apps.getApplicationName(getActivity()), version,
+                    String.format("%s: %s %s %s", Apps.getApplicationName(getActivity()), versionTitle,
                             "SDK: " + Build.VERSION.SDK_INT, Build.MANUFACTURER));
         } catch (final NameNotFoundException e) {
         }
@@ -1012,61 +1039,23 @@ public class PrefFragment2 extends UIFragment {
         asButton(appEngine);
         Views.visible(appEngine, false /**LOG.isEnable || AppsConfig.IS_PRO**/);
 
-        // Only the fdroid flavour has engines to pick between; every other build has one for
-        // each, and AppState.getPdfEngine()/getEpubEngine() answer with it whatever these hold.
+        // A JS flavour has one engine for each, and AppState.getPdfEngine()/getEpubEngine() answer
+        // with it whatever these hold.
         Views.visible(inflate.findViewById(R.id.pdfEngineRow), Engines.IS_ENGINE_CHOICE);
-        Views.visible(inflate.findViewById(R.id.epubEngineRow), Engines.IS_ENGINE_CHOICE);
+        Views.visible(inflate.findViewById(R.id.epubEngineRow),
+                Engines.IS_ENGINE_CHOICE && FoliateContext.isWebViewSupported());
 
-        // Which engine renders a PDF. The choice is read when a document is opened, so the books
-        // and the covers already on screen keep the engine they were opened with: the cover cache
-        // is dropped so the library redraws them with the new one.
+        // Which engine renders a PDF
         final TextView pdfEngine = inflate.findViewById(R.id.pdfEngine);
-        asButton(pdfEngine, pdfEngineName(AppState.get().pdfEngine));
-        pdfEngine.setOnClickListener(v -> {
-            final PopupMenu popupMenu = new PopupMenu(v.getContext(), v);
-            for (final int engine : PDF_ENGINES) {
-                popupMenu.getMenu().add(pdfEngineName(engine)).setOnMenuItemClickListener(item -> {
-                    if (engine == AppState.PDF_ENGINE_PDFIUM && !PdfiumContext.isAvailable()) {
-                        Toast.makeText(v.getContext(), R.string.msg_pdf_engine_unavailable, Toast.LENGTH_LONG).show();
-                        return false;
-                    }
-                    if (AppState.get().pdfEngine != engine) {
-                        AppState.get().pdfEngine = engine;
-                        ImageExtractor.clearCodeDocument();
-                        TempHolder.listHash++;
-                    }
-                    asButton(pdfEngine, pdfEngineName(engine));
-                    return false;
-                });
-            }
-            popupMenu.show();
-        });
+        asButton(pdfEngine, PdfEngineMenu.name(getContext(), AppState.get().pdfEngine));
+        pdfEngine.setOnClickListener(v -> PdfEngineMenu.show(v, ImageExtractor::clearCodeDocument,
+                () -> asButton(pdfEngine, PdfEngineMenu.name(getContext(), AppState.get().pdfEngine))));
 
-        // Which engine lays out a reflowable book. Dropping the cached outline matters as much as
-        // dropping the covers: the TOC's page numbers are serialized per book, and they came from
-        // whichever engine produced them.
+        // Which engine lays out a reflowable book
         final TextView epubEngine = inflate.findViewById(R.id.epubEngine);
-        asButton(epubEngine, epubEngineName(AppState.get().epubEngine));
-        epubEngine.setOnClickListener(v -> {
-            final PopupMenu popupMenu = new PopupMenu(v.getContext(), v);
-            for (final int engine : EPUB_ENGINES) {
-                popupMenu.getMenu().add(epubEngineName(engine)).setOnMenuItemClickListener(item -> {
-                    if (engine == AppState.EPUB_ENGINE_FOLIATE && !FoliateContext.isAvailable()) {
-                        Toast.makeText(v.getContext(), R.string.msg_epub_engine_unavailable, Toast.LENGTH_LONG).show();
-                        return false;
-                    }
-                    if (AppState.get().epubEngine != engine) {
-                        AppState.get().epubEngine = engine;
-                        ImageExtractor.clearCodeDocument();
-                        CacheZipUtils.removeOutlineCache();
-                        TempHolder.listHash++;
-                    }
-                    asButton(epubEngine, epubEngineName(engine));
-                    return false;
-                });
-            }
-            popupMenu.show();
-        });
+        asButton(epubEngine, EpubEngineMenu.name(getContext(), AppState.get().epubEngine));
+        epubEngine.setOnClickListener(v -> EpubEngineMenu.show(v, () -> {
+        }, () -> asButton(epubEngine, EpubEngineMenu.name(v.getContext(), AppState.get().epubEngine))));
 
 //        appEngine.setOnClickListener(v -> {
 //            if (BooksService.isRunning) {
@@ -1235,25 +1224,15 @@ public class PrefFragment2 extends UIFragment {
 
         configSingleClick = (ConfLineView) inflate.findViewById(R.id.configSingeClick);
         configSingleClick.init(//
-                // LibreraX remembered but not installed opens the mode chooser, and reads so here
-                () -> AppState.get().isRememberMode && !(AppSP.get().readingMode == AppState.READING_MODE_LIBRERAX
-                        && !LibreraX.isInstalled(getActivity())) ? AppSP.get().readingMode
-                        : AppState.READING_MODE_SELECT_MODE,//
+                () -> AppState.get().isRememberMode ? AppSP.get().readingMode : AppState.READING_MODE_SELECT_MODE,//
                 value -> {
                     AppState.get().isRememberMode = value != AppState.READING_MODE_SELECT_MODE;
-                    if (value == AppState.READING_MODE_LIBRERAX) {
-                        LibreraX.rememberView();
-                    }
                     AppSP.get().readingMode = value;
                 },//
                 of(getString(R.string.select_mode), AppState.READING_MODE_SELECT_MODE),//
                 // marked in the list as the open-with menus mark the same modes
                 of(AppState.get().nameVerticalMode, AppState.READING_MODE_SCROLL).mark("①"),//
                 of(AppState.get().nameHorizontalMode, AppState.READING_MODE_BOOK).mark("②"),//
-                of(getString(R.string.librerax), AppState.READING_MODE_LIBRERAX).mark("③")
-                        // not installed, it cannot open books: the download is offered instead
-                        .requires(() -> LibreraX.isInstalled(getActivity()),
-                                () -> LibreraX.showNotInstalled(getActivity(), null)),//
                 of(AppState.get().nameMusicianMode, AppState.READING_MODE_MUSICIAN).mark("Ⓜ"),//
                 of(getString(R.string.tag_manager), AppState.READING_MODE_TAG_MANAGER).mark("Ⓣ"),//
                 of(getString(R.string.open_with), AppState.READING_MODE_OPEN_WITH).mark("⎘")//
@@ -1817,7 +1796,7 @@ public class PrefFragment2 extends UIFragment {
         supportOther.setChecked(AppState.get().supportOther);
         supportOther.setText(
 
-                getString(R.string.other) + " (CHM/...)");
+                getString(R.string.other) + " (CHM/LIT/...)");
         supportOther.setOnCheckedChangeListener((buttonView, isChecked) -> {
             AppState.get().supportOther = isChecked;
             ExtUtils.updateSearchExts();
@@ -1840,18 +1819,18 @@ public class PrefFragment2 extends UIFragment {
         // app password
         final CheckBox isAppPassword = inflate.findViewById(R.id.isAppPassword);
         isAppPassword.setChecked(PasswordState.get()
-                                              .hasPassword() && AppState.get().isAppPassword);
+                                              .hasPassword() && PasswordState.get().isAppPassword);
         isAppPassword.setOnCheckedChangeListener((buttonView, isChecked) -> {
 
             if (isChecked && PasswordState.get()
                                           .hasPassword()) {
-                AppState.get().isAppPassword = true;
+                PasswordState.get().setAppPassword(true);
             } else if (!PasswordState.get()
                                      .hasPassword()) {
                 PasswordDialog.showDialog(getActivity(), true, () -> isAppPassword.setChecked(PasswordState.get()
                                                                                                            .hasPassword()));
             } else {
-                AppState.get().isAppPassword = false;
+                PasswordState.get().setAppPassword(false);
                 isAppPassword.setChecked(false);
             }
         });
@@ -1861,7 +1840,7 @@ public class PrefFragment2 extends UIFragment {
                     if (PasswordState.get()
                                      .hasPassword()) {
                         isAppPassword.setChecked(true);
-                        AppState.get().isAppPassword = true;
+                        PasswordState.get().setAppPassword(true);
                     }
                 }));
 
@@ -1939,8 +1918,12 @@ public class PrefFragment2 extends UIFragment {
         // Rebuilds the library from the folders now listed, without going through the dialog
         // to reach the same scan.
         TextView updateLibrary = inflate.findViewById(R.id.onUpdateLibrary);
-        PrefDialogs.asFilledButton(updateLibrary);
+        asButton(updateLibrary);
         updateLibrary.setOnClickListener(v -> onScan());
+        syncLibrary = inflate.findViewById(R.id.onSyncLibrary);
+        PrefDialogs.asSyncButton(syncLibrary, accent);
+        syncLibrary.setOnClickListener(v -> syncNow.performClick());
+        updateSyncNow();
 
         asButton(inflate.findViewById(R.id.importButton))
                 .setOnClickListener(v -> PrefDialogs.importDialog(getActivity()));
@@ -2394,8 +2377,9 @@ public class PrefFragment2 extends UIFragment {
                 view.setBackgroundColor(Color.TRANSPARENT);
                 final int intColor = Color.parseColor(color);
                 final View img = view.findViewById(R.id.itColor);
-                TintUtil.setColorSwatch(img, intColor);
+                plainSwatch(img, intColor);
                 img.setContentDescription(getString(R.string.color));
+                view.setTag(intColor);
 
                 colorsLine.addView(view, new LayoutParams(Dips.dpToPx(30), Dips.dpToPx(30)));
 
@@ -2404,6 +2388,7 @@ public class PrefFragment2 extends UIFragment {
                     @Override public void onClick(View v) {
                         TintUtil.color = intColor;
                         AppState.get().tintThemeColor = intColor;
+                        markColorInUse(colorsLine, intColor);
                         TempHolder.listHash++;
 
                         onTintChanged();
@@ -2414,6 +2399,7 @@ public class PrefFragment2 extends UIFragment {
                     }
                 });
             }
+            markColorInUse(colorsLine, AppState.get().tintThemeColor);
 
             View view = inflater.inflate(R.layout.item_color, (ViewGroup) inflate, false);
             view.setBackgroundColor(Color.TRANSPARENT);
@@ -2436,6 +2422,7 @@ public class PrefFragment2 extends UIFragment {
                             AppState.get().userColor = color;
                             AppState.get().tintThemeColor = color;
                             TintUtil.color = color;
+                            markColorInUse(colorsLine, color);
                             img.setColorFilter(color);
                             TintUtil.setColorSwatchOutline(img, color);
 
@@ -2485,6 +2472,7 @@ public class PrefFragment2 extends UIFragment {
             isAccentTextColor.setOnCheckedChangeListener(new OnCheckedChangeListener() {
                 @Override public void onCheckedChanged(CompoundButton compoundButton, boolean b) {
                     AppState.get().isUiTextColor = b;
+                    markColorInUse(colorsLine, b ? AppState.get().uiTextColor : null);
                     onAccent.run();
                 }
             });
@@ -2506,8 +2494,9 @@ public class PrefFragment2 extends UIFragment {
                 view.setBackgroundColor(Color.TRANSPARENT);
 
                 final View img = view.findViewById(R.id.itColor);
-                TintUtil.setColorSwatch(img, intColor);
+                plainSwatch(img, intColor);
                 img.setContentDescription(getString(R.string.color));
+                view.setTag(intColor);
 
                 colorsLine.addView(view, new LayoutParams(Dips.dpToPx(30), Dips.dpToPx(30)));
 
@@ -2518,6 +2507,7 @@ public class PrefFragment2 extends UIFragment {
                         AppState.get().isUiTextColor = true;
                         AppState.get().uiTextColor = intColor;
                         AppState.get().uiTextColorUser = intColor;
+                        markColorInUse(colorsLine, intColor);
 
                         isAccentTextColor.setChecked(AppState.get().isUiTextColor);
 
@@ -2526,6 +2516,7 @@ public class PrefFragment2 extends UIFragment {
                     }
                 });
             }
+            markColorInUse(colorsLine, AppState.get().isUiTextColor ? AppState.get().uiTextColor : null);
 
             View view = inflater.inflate(R.layout.item_color, (ViewGroup) inflate, false);
             view.setBackgroundColor(Color.TRANSPARENT);
@@ -2544,6 +2535,7 @@ public class PrefFragment2 extends UIFragment {
                             AppState.get().isUiTextColor = true;
                             AppState.get().uiTextColor = color;
                             AppState.get().uiTextColorUser = color;
+                            markColorInUse(colorsLine, color);
 
                             img.setColorFilter(color);
                             TintUtil.setColorSwatchOutline(img, color);
@@ -2640,6 +2632,9 @@ public class PrefFragment2 extends UIFragment {
                 Urls.open(getActivity(), WWW_SITE);
             }
         });
+
+        // every release's changes, on the web site, in the browser
+        asButton(inflate.findViewById(R.id.openChangelog)).setOnClickListener(v -> Urls.open(getActivity(), WWW_CHANGELOG));
 
         asButton(inflate.findViewById(R.id.openBeta)).
 
@@ -2848,15 +2843,10 @@ public class PrefFragment2 extends UIFragment {
 
         statusBarHack = getActivity().findViewById(R.id.systemBarHack);
 
-        overlay =
-
-                getActivity().
-
-                                     findViewById(R.id.overlay);
-
         TextView onProfile = inflate.findViewById(R.id.onProfile);
 
         profileLetter = inflate.findViewById(R.id.profileLetter);
+        showUpdateNotice(inflate.findViewById(R.id.updateToNewApp));
 
         final String p = AppProfile.getCurrent();
 
@@ -2871,54 +2861,7 @@ public class PrefFragment2 extends UIFragment {
         onProfile.setContentDescription(p + " " + getString(R.string.profile));
 
         asButton(onProfile);
-        onProfile.setOnClickListener(v ->
-
-        {
-
-            if (BooksService.isRunning) {
-                Toast.makeText(getActivity(), R.string.please_wait_books_are_being_processed_, Toast.LENGTH_SHORT)
-                     .show();
-                return;
-            }
-
-            MyPopupMenu popup = new MyPopupMenu(getActivity(), v);
-
-            // The head names what the rows under it choose between, now that the panel no
-            // longer carries the word beside the button.
-            popup.getMenu()
-                 .add(R.string.profile)
-                 .asTitle();
-
-            List<String> all = AppProfile.getAllProfiles();
-            for (String profile : all) {
-
-                popup.getMenu()
-                     .setDrawable(TxtUtils.getFirstLetter(profile),
-                             AppProfile.getProfileColorDrawable(getActivity(), profile))
-                     .add(profile)
-                     .setOnMenuItemClickListener(menu -> {
-                         {
-                             if (!profile.equals(AppProfile.getCurrent())) {
-
-                                 AlertDialogs.showOkDialog(getActivity(),
-                                         getActivity().getString(R.string.do_you_want_to_switch_profile_),
-                                         new Runnable() {
-
-                                             @Override public void run() {
-                                                 AppProfile.saveCurrent(getActivity(), profile);
-                                                 RecentUpates.updateAll();
-                                                 onTheme();
-                                             }
-                                         });
-                             }
-
-                             return false;
-                         }
-                     });
-            }
-            popup.show();
-
-        });
+        onProfile.setOnClickListener(v -> showProfileMenu(getActivity(), v));
         profileLetter.setOnClickListener(v -> onProfile.performClick());
 
         final View.OnLongClickListener onDefaultProfile = v -> {
@@ -2940,16 +2883,7 @@ public class PrefFragment2 extends UIFragment {
                     CacheZipUtils.removeSafBookCopies();
 
 
-                    final BookCSS b = new BookCSS();
-                    b.resetToDefault(getActivity());
-                    IO.writeObjSync(AppProfile.syncCSS, b);
-
-                    final AppState o = new AppState();
-                    o.defaults(getActivity());
-
-                    IO.writeObjSync(AppProfile.syncState, o);
-
-                    AppProfile.syncExclude.delete();
+                    AppProfile.resetSettings(getActivity());
 
                     File rootFiles = AppProfile.SYNC_FOLDER_DEVICE_PROFILE;
                     if (rootFiles != null && rootFiles.listFiles()!=null) {
@@ -3016,6 +2950,16 @@ public class PrefFragment2 extends UIFragment {
     private void onEink() {
         AppState.get().appTheme = AppState.THEME_INK;
         AppState.get().blueLightAlpha = 0;
+        // Panels over the page are solid on e-paper: see-through, they are only grey smudge
+        AppState.get().transparencyUI = 255;
+        // Pages turn without sliding: every frame of a slide is a smear on e-paper
+        AppState.get().isScrollAnimation = false;
+        AppState.get().isBookPageCurl = false;
+        // and the page is plain white with black words, no paper picture under it
+        AppState.get().isDayNotInvert = true;
+        AppState.get().isUseBGImageDay = false;
+        AppState.get().colorDayBg = AppState.COLOR_WHITE;
+        AppState.get().colorDayText = AppState.COLOR_BLACK;
         AppState.get().tintThemeColor = Color.BLACK;
         AppState.get().uiTextColor = Color.BLACK;
         AppState.get().isUiTextColor = true;
@@ -3029,22 +2973,6 @@ public class PrefFragment2 extends UIFragment {
         getActivity().finish();
         MainTabs2.startActivity(getActivity(), TempHolder.get().currentTab);
 
-    }
-
-    /** The engines {@link AppState#pdfEngine} can be set to, in the order they are offered. */
-    private static final int[] PDF_ENGINES = {AppState.PDF_ENGINE_MUPDF, AppState.PDF_ENGINE_PDFIUM};
-
-    /** The engines {@link AppState#epubEngine} can be set to, in the order they are offered. */
-    private static final int[] EPUB_ENGINES = {AppState.EPUB_ENGINE_MUPDF, AppState.EPUB_ENGINE_FOLIATE};
-
-    /** The engine's name as the preference shows it; the libraries' own names, so untranslated. */
-    private static String epubEngineName(final int engine) {
-        return engine == AppState.EPUB_ENGINE_FOLIATE ? "foliate-js" : "MuPDF";
-    }
-
-    /** The engine's name as the preference shows it; the libraries' own names, so untranslated. */
-    private static String pdfEngineName(final int engine) {
-        return engine == AppState.PDF_ENGINE_PDFIUM ? "PDFium" : "MuPDF";
     }
 
     /**
@@ -3073,6 +3001,44 @@ public class PrefFragment2 extends UIFragment {
     private static final int[] APP_BOXES = {R.id.onRateIt, R.id.downloadPRO, R.id.libreraXGithub,
             R.id.whatIsNew, R.id.libraryLicenses, R.id.onMailSupport, R.id.openWeb, R.id.openBeta,
             R.id.openWiki, R.id.onTelegram};
+
+    /** The flavours that are the app to stay on; every other one is asked to move. */
+    private static final List<String> CURRENT_FLAVORS = Arrays.asList("librera", "pro", "fdroid");
+
+    /** "Please update to ... Librera Reader or LibreraX", each name a link to where it is got. */
+    private void showUpdateNotice(TextView notice) {
+        if (notice == null || CURRENT_FLAVORS.contains(AppsConfig.FLAVOR)) {
+            return;
+        }
+        final String librera = getString(R.string.librera_reader);
+        final String librerax = getString(R.string.librerax);
+        final String text = getString(R.string.update_to_new_app, librera, librerax);
+        final SpannableString spannable = new SpannableString(text);
+        link(spannable, text, librera, AppsConfig.IS_FDROID
+                ? "https://f-droid.org/packages/com.foobnix.pro.pdf.reader/"
+                : "https://play.google.com/store/apps/details?id=com.foobnix.pdf.reader");
+        link(spannable, text, librerax, LibreraX.downloadUrl());
+        notice.setText(spannable);
+        // the accent the buttons around it are drawn in, not the theme colour, which on a dark
+        // panel of the same colour family was all but invisible
+        notice.setLinkTextColor(TxtUtils.getLinkTextColor(notice.getContext()));
+        notice.setMovementMethod(LinkMovementMethod.getInstance());
+        notice.setVisibility(View.VISIBLE);
+    }
+
+    /** Underlines a name in the text and opens the url when it is tapped. */
+    private static void link(SpannableString spannable, String text, String name, String url) {
+        final int start = text.indexOf(name);
+        if (start < 0) {
+            return;
+        }
+        spannable.setSpan(new ClickableSpan() {
+            @Override
+            public void onClick(View widget) {
+                Urls.open(widget.getContext(), url);
+            }
+        }, start, start + name.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    }
 
     private static void markAppBoxes(View root) {
         for (int id : APP_BOXES) {
@@ -3383,13 +3349,7 @@ public class PrefFragment2 extends UIFragment {
     @Override public void onResume() {
         super.onResume();
 
-        BrightnessHelper.updateOverlay(overlay);
-        BrightnessHelper.showBlueLigthDialogAndBrightness(getActivity(), inflate, new Runnable() {
-
-            @Override public void run() {
-                BrightnessHelper.updateOverlay(overlay);
-            }
-        });
+        BrightnessHelper.showBlueLigthDialogAndBrightness(getActivity(), inflate, null);
 
         rotationText();
 
@@ -3448,6 +3408,53 @@ public class PrefFragment2 extends UIFragment {
 
     public String getFullDeviceInfo() {
         return "(" + Build.BRAND + ", " + Build.MODEL + ", " + android.os.Build.VERSION.RELEASE + ", " + Dips.screenWidthDP() + "dp" + ")";
+    }
+
+    /**
+     * The profiles to switch to, under the view tapped: Settings' profile button and the Sync
+     * tab's header both open it. A switch asks first, then reopens the library on the new one.
+     */
+    public static void showProfileMenu(final FragmentActivity a, View anchor) {
+        if (a == null) {
+            return;
+        }
+        if (BooksService.isRunning) {
+            Toast.makeText(a, R.string.please_wait_books_are_being_processed_, Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        MyPopupMenu popup = new MyPopupMenu(a, anchor);
+
+        // The head names what the rows under it choose between, now that the panel no
+        // longer carries the word beside the button.
+        popup.getMenu().add(R.string.profile).asTitle();
+
+        for (String profile : AppProfile.getAllProfiles()) {
+            popup.getMenu()
+                 .setDrawable(TxtUtils.getFirstLetter(profile), AppProfile.getProfileColorDrawable(a, profile))
+                 .add(profile)
+                 .setOnMenuItemClickListener(menu -> {
+                     if (!profile.equals(AppProfile.getCurrent())) {
+                         AlertDialogs.showOkDialog(a, a.getString(R.string.do_you_want_to_switch_profile_), () -> {
+                             AppProfile.saveCurrent(a, profile);
+                             RecentUpates.updateAll();
+                             reopenLibrary(a);
+                         });
+                     }
+                     return false;
+                 });
+        }
+        popup.show();
+    }
+
+    /** The library opened again, on whatever profile and theme are now set. */
+    private static void reopenLibrary(FragmentActivity a) {
+        Apps.accessibilityText(a, R.string.apply);
+        IMG.clearMemoryCache();
+        AppProfile.save(a);
+        AppProfile.clear();
+        a.finish();
+        MainTabs2.startActivity(a, TempHolder.get().currentTab);
     }
 
     public void onTheme() {
@@ -3534,6 +3541,28 @@ public class PrefFragment2 extends UIFragment {
 
         }
         asButton(themeColor);
+    }
+
+    /**
+     * A colour swatch with no frame, kept out of the pass that rings every shape on the screen
+     * in the link colour: the colour is the whole of it.
+     */
+    private static void plainSwatch(View img, int color) {
+        TintUtil.setColorSwatch(img, color);
+        ((GradientDrawable) img.getBackground()).setStroke(0, Color.TRANSPARENT);
+        img.setTag("no_tint");
+    }
+
+    /** The colour in use ticked in a row of swatches, each tagged with its colour; none for null. */
+    private static void markColorInUse(LinearLayout line, Integer inUse) {
+        for (int i = 0; i < line.getChildCount(); i++) {
+            final View child = line.getChildAt(i);
+            if (child.getTag() instanceof Integer) {
+                final int color = (Integer) child.getTag();
+                TintUtil.markInUse(child.findViewById(R.id.itColor), inUse != null && inUse == color,
+                                   MagicHelper.isColorDark(color));
+            }
+        }
     }
 
     private void saveChanges() {

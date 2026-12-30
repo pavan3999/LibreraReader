@@ -34,6 +34,13 @@ public class PageImageState {
      * page bitmap is not cropped.
      */
     private final SparseArray<RectF> pagesCrop = new SparseArray<RectF>();
+    /**
+     * The same for half pages and turned pages, keyed by page * 3 + half (0 a whole page): the
+     * part (0..1) kept of the bitmap as turned and cut, which the page's sharp zoom part is
+     * drawn from. They are rendered on Glide's threads while the reader reads them, hence the
+     * lock.
+     */
+    private final SparseArray<RectF> halvesCrop = new SparseArray<RectF>();
     private Matrix matrix = new Matrix();
 
     public static volatile int currentPage = 0;
@@ -51,7 +58,8 @@ public class PageImageState {
      * Changes whenever the text, links and marks held per page are thrown away. They are filled
      * only while a page is rendered, so a page image kept from before - Glide holds them in
      * memory across readers - would come back with no marks and no text: it is part of the key
-     * the images are cached under.
+     * the images are cached under. A stroke drawn into a PDF changes it too, for the page to be
+     * rendered again rather than handed back as it was.
      */
     public volatile int pagesGeneration;
 
@@ -62,6 +70,27 @@ public class PageImageState {
         pagesLinks.clear();
         pagesMarks.clear();
         pagesCrop.clear();
+        synchronized (halvesCrop) {
+            halvesCrop.clear();
+        }
+    }
+
+    /** @param half 1 the left half, 2 the right one, 0 the whole page */
+    public RectF getDrawnCrop(int page, int half) {
+        synchronized (halvesCrop) {
+            final RectF crop = halvesCrop.get(page * 3 + half);
+            return crop == null ? null : new RectF(crop);
+        }
+    }
+
+    public void putDrawnCrop(int page, int half, RectF crop) {
+        synchronized (halvesCrop) {
+            if (crop == null) {
+                halvesCrop.remove(page * 3 + half);
+            } else {
+                halvesCrop.put(page * 3 + half, new RectF(crop));
+            }
+        }
     }
 
     public RectF getPageCrop(int page) {
@@ -78,6 +107,9 @@ public class PageImageState {
 
     public void clearPagesCrop() {
         pagesCrop.clear();
+        synchronized (halvesCrop) {
+            halvesCrop.clear();
+        }
     }
 
     public List<TextWord> getSelectedWords(int page) {

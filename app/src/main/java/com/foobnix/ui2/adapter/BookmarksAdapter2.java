@@ -47,7 +47,7 @@ public class BookmarksAdapter2 extends AppRecycleAdapter<AppBookmark, BookmarksV
         final AppBookmark item = getItem(position);
 
         holder.page.setText(TxtUtils.percentFormatInt(item.getPercent()));
-        FileMeta m = AppDB.get().load(MyPath.toAbsolute(item.path));
+        FileMeta m = AppDB.get().load(item.getPath());
 
         if (m != null && m.getPages() != null && m.getPages() > 0) {
             holder.page.setText("" + Math.round(item.getPercent() * m.getPages()));
@@ -106,12 +106,10 @@ public class BookmarksAdapter2 extends AppRecycleAdapter<AppBookmark, BookmarksV
 
         IMG.getCoverPageWithEffect(holder.image.getContext(), item.getPath(),  null).into(holder.image);
 
-        Clouds.showHideCloudImage(holder.cloudImage, item.getPath());
+        Clouds.showHideCloudImageInList(holder.cloudImage, item.getPath());
 
 
-        if (!AppState.get().isBorderAndShadow) {
-            holder.parent.setBackgroundColor(Color.TRANSPARENT);
-        }
+        FileMetaAdapter.showShadow(holder.parent, AppState.get().isBorderAndShadow);
 
         bindItemClickAndLongClickListeners(holder.parent, getItem(position));
 

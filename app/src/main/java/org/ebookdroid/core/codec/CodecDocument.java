@@ -34,6 +34,10 @@ public interface CodecDocument {
 
     void recycle();
 
+    /** Stops the work the document is doing now, from any thread; only MuPDF can. */
+    default void abort() {
+    }
+
     BookType getBookType();
 
     /**
@@ -54,6 +58,14 @@ public interface CodecDocument {
 
 	boolean hasChanges();
 	void deleteAnnotation(long pageNumber, int index);
+
+	/** Moves a drawing on a page by dx, dy in page units; only a PDF has any to move. */
+	default void moveAnnotation(long pageHandle, int index, float dx, float dy) {
+	}
+
+	/** Gives a drawing a colour (unless null) and a line width (when above 0). */
+	default void styleAnnotation(long pageHandle, int index, float[] color, float width) {
+	}
 
 	void saveAnnotations(String path);
 
@@ -106,4 +118,13 @@ public interface CodecDocument {
     // page is estimated by the bookmark percent, returns the nearest page (+-10) with the text,
     // else the nearest page with the page text, else -1
     int findBookmarkPage(int page, String text, String pageText);
+
+    /**
+     * The same over {@code range} pages either side. A book laid out on another device, by another
+     * engine or at another font size can put the text further from its percentage than the usual
+     * ten pages; a fixed layout never moves it, and searches only the usual range.
+     */
+    default int findBookmarkPage(int page, String text, String pageText, int range) {
+        return findBookmarkPage(page, text, pageText);
+    }
 }

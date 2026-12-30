@@ -39,6 +39,43 @@ public class Android6 {
         return true;
     }
 
+    private static volatile boolean lastCanWrite;
+    private static volatile long lastCanWriteAt;
+
+    /**
+     * {@link #canWrite} as answered within the last two seconds, for what asks again and again:
+     * the system is asked over Binder, and for every cover of a list scrolled that froze the
+     * library (ANR, 10.2.51).
+     */
+    public static boolean canWriteLately(Context c) {
+        final long now = android.os.SystemClock.elapsedRealtime();
+        if (lastCanWriteAt == 0 || now - lastCanWriteAt > 2000) {
+            lastCanWrite = canWrite(c);
+            lastCanWriteAt = now;
+        }
+        return lastCanWrite;
+    }
+
+    /**
+     * Whether the system has a screen where the user can let the app read all files. Android TV
+     * and Google TV have none (and no document picker either: a stub stands in for it), so there
+     * the app's "Allow" could only ever end in an error.
+     */
+    public static boolean canAskAllFiles(Context c) {
+        if (Build.VERSION.SDK_INT < 30) {
+            return true;
+        }
+        try {
+            PackageManager pm = c.getPackageManager();
+            Intent app = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.fromParts("package", c.getPackageName(), null));
+            return app.resolveActivity(pm) != null
+                    || new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).resolveActivity(pm) != null;
+        } catch (Exception e) {
+            LOG.e(e);
+            return true;
+        }
+    }
+
     public static void checkPermissions(final Activity a, boolean checkWhatIsNew) {
         if (Build.VERSION.SDK_INT >= 30) {
             LOG.d("Environment.isExternalStorageManager()", Environment.isExternalStorageManager(), Build.VERSION.SDK_INT);

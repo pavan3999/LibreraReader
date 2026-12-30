@@ -17,6 +17,7 @@ import com.foobnix.android.utils.LOG;
 import com.foobnix.model.AppSP;
 import com.foobnix.model.AppState;
 import com.foobnix.pdf.info.AnnotationsFinder;
+import com.foobnix.tts.ReadingHighlight;
 import com.foobnix.pdf.info.AnnotationsPainter;
 import com.foobnix.pdf.info.R;
 import com.foobnix.pdf.info.model.BookCSS;
@@ -131,18 +132,21 @@ public class EventDraw implements IEvent {
         //}
 
         if (AppState.get().isShowLastPageRed && AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN && page.isLastPage) {
-            rect.setColor(ColorUtils.setAlphaComponent(Color.RED, 150));
+            // In musician's mode's colour, chosen in its settings
+            rect.setColor(ColorUtils.setAlphaComponent(MagicHelper.getMusicColor(), 150));
             rect.setStyle(Style.FILL);
             canvas.drawRect(fixedPageBounds.left - Dips.DP_1, fixedPageBounds.bottom - Dips.DP_25, fixedPageBounds.right + Dips.DP_1, fixedPageBounds.bottom + Dips.DP_1, rect);
             canvas.drawRect(fixedPageBounds.left - Dips.DP_1, fixedPageBounds.bottom - fixedPageBounds.height() / 4 - Dips.DP_5, fixedPageBounds.right + Dips.DP_1, fixedPageBounds.bottom - fixedPageBounds.height() / 4, rect);
 
         } else if (AppState.get().isShowLineDividing && AppSP.get().readingMode == AppState.READING_MODE_MUSICIAN) {
-            rect.setColor(ColorUtils.setAlphaComponent(Color.GRAY, 200));
+            rect.setColor(ColorUtils.setAlphaComponent(MagicHelper.getMusicColor(), 200));
             rect.setStyle(Style.FILL);
             canvas.drawRect(fixedPageBounds.left - Dips.DP_1, fixedPageBounds.bottom - Dips.DP_2, fixedPageBounds.right + Dips.DP_1, fixedPageBounds.bottom + Dips.DP_1, rect);
 
         }
 
+
+        MagicHelper.drawInkPageEdges(canvas, fixedPageBounds, canvas.getClipBounds());
 
         // TODO Draw there
         // drawLine(page);
@@ -152,6 +156,7 @@ public class EventDraw implements IEvent {
         // drawSomething(page);
         // drawHighlights(page);
         drawAnnotations(page);
+        drawReading(page);
         drawSelectedText(page);
 
         return res;
@@ -227,8 +232,7 @@ public class EventDraw implements IEvent {
             return;
         }
 
-        paintWrods.setColor(AppState.get().isDayNotInvert ? Color.BLUE : Color.YELLOW);
-        paintWrods.setAlpha(60);
+        MagicHelper.setLinkPaint(paintWrods);
 
         for (final PageLink link : page.links) {
             final RectF rect = page.getLinkSourceRect(pageBounds, link);
@@ -258,9 +262,23 @@ public class EventDraw implements IEvent {
         for (final AnnotationsFinder.Drawn mark : page.marks) {
             for (final RectF normalized : mark.rects) {
                 final RectF rect = page.getPageRegion(pageBounds, new RectF(normalized));
+                if (rect == null) {
+                    continue; // on the other half of a page cut in two
+                }
                 rect.offset(-viewState.viewBase.x, -viewState.viewBase.y);
                 AnnotationsPainter.draw(canvas, rect, mark.annotation);
             }
+        }
+    }
+
+    private void drawReading(final Page page) {
+        for (final RectF normalized : ReadingHighlight.on(page.index.docIndex)) {
+            final RectF rect = page.getPageRegion(pageBounds, new RectF(normalized));
+            if (rect == null) {
+                continue; // on the other half of a page cut in two (crash while reading aloud, 10.2.51)
+            }
+            rect.offset(-viewState.viewBase.x, -viewState.viewBase.y);
+            AnnotationsPainter.drawReading(canvas, rect);
         }
     }
 
@@ -271,8 +289,10 @@ public class EventDraw implements IEvent {
 
         if (page.selectionAnnotion != null) {
             final RectF rect = page.getPageRegion(pageBounds, new RectF(page.selectionAnnotion));
-            rect.offset(-viewState.viewBase.x, -viewState.viewBase.y);
-            canvas.drawRect(rect, p);
+            if (rect != null) {
+                rect.offset(-viewState.viewBase.x, -viewState.viewBase.y);
+                canvas.drawRect(rect, p);
+            }
         }
 
         if (page.selectedText.isEmpty()) {
@@ -280,6 +300,9 @@ public class EventDraw implements IEvent {
         }
         for (RectF selected : page.selectedText) {
             final RectF rect = page.getPageRegion(pageBounds, new RectF(selected));
+            if (rect == null) {
+                continue;
+            }
             rect.offset(-viewState.viewBase.x, -viewState.viewBase.y);
             canvas.drawRect(rect, p);
         }

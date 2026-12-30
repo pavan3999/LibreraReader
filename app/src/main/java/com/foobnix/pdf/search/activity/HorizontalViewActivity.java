@@ -1,5 +1,6 @@
 package com.foobnix.pdf.search.activity;
 
+import com.foobnix.pdf.info.PageUrl;
 import static com.foobnix.pdf.info.ExtUtils.finishOtherViewer;
 
 import android.app.ActionBar.LayoutParams;
@@ -43,6 +44,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.graphics.PorterDuffColorFilter;
 
+import androidx.appcompat.widget.TooltipCompat;
 import androidx.fragment.app.Fragment;
 import androidx.viewpager.widget.ViewPager;
 import androidx.viewpager.widget.ViewPager.OnPageChangeListener;
@@ -55,6 +57,7 @@ import com.foobnix.android.utils.TxtUtils;
 import com.foobnix.android.utils.Vibro;
 import com.foobnix.android.utils.Views;
 import com.foobnix.drive.GFile;
+import com.foobnix.drive.OpenBookSync;
 import com.foobnix.ext.CacheZipUtils;
 import com.foobnix.model.AppProfile;
 import com.foobnix.model.AppSP;
@@ -79,8 +82,12 @@ import com.foobnix.pdf.info.view.BrightnessHelper;
 import com.foobnix.pdf.info.view.Dialogs;
 import com.foobnix.pdf.info.view.DialogsPlaylist;
 import com.foobnix.pdf.info.view.DragingDialogs;
+import com.foobnix.pdf.info.view.DrawView;
 import com.foobnix.pdf.info.view.HorizontallSeekTouchEventListener;
+import com.foobnix.pdf.info.view.LandscapeSplit;
 import com.foobnix.pdf.info.view.HypenPanelHelper;
+import com.foobnix.pdf.info.view.TempBookPanelHelper;
+import com.foobnix.pdf.info.TempBook;
 import com.foobnix.pdf.info.view.MyPopupMenu;
 import com.foobnix.pdf.info.view.ProgressDraw;
 import com.foobnix.pdf.info.view.UnderlineImageView;
@@ -97,9 +104,14 @@ import com.foobnix.pdf.search.activity.msg.MessageAutoFit;
 import com.foobnix.pdf.search.activity.msg.MessageEvent;
 import com.foobnix.pdf.search.activity.msg.MessagePageXY;
 import com.foobnix.pdf.search.activity.msg.MessegeBrightness;
+import com.foobnix.pdf.search.activity.msg.MessageEditMark;
+import com.foobnix.pdf.search.activity.msg.MessageEraseAnnotation;
+import com.foobnix.pdf.search.activity.msg.MessageSelectAnnotation;
 import com.foobnix.pdf.search.activity.msg.NotifyAllFragments;
 import com.foobnix.pdf.search.menu.MenuBuilderM;
+import com.foobnix.pdf.search.menu.PageEffect;
 import com.foobnix.pdf.search.view.CloseAppDialog;
+import com.foobnix.pdf.search.view.PageCurlView;
 import com.foobnix.pdf.search.view.VerticalViewPager;
 import com.foobnix.sys.ClickUtils;
 import com.foobnix.sys.TempHolder;
@@ -112,6 +124,7 @@ import com.foobnix.tts.TtsStatus;
 import com.foobnix.ui2.AdsFragmentActivity;
 import com.foobnix.ui2.AppDB;
 import com.foobnix.ui2.MainTabs2;
+import com.foobnix.ui2.ReaderRemote;
 import com.foobnix.ui2.MyContextWrapper;
 import com.foobnix.librerax.BookOpenGuard;
 import com.foobnix.librerax.LibreraX;
@@ -126,10 +139,19 @@ import org.greenrobot.eventbus.ThreadMode;
 
 import java.util.concurrent.TimeUnit;
 
-public class HorizontalViewActivity extends AdsFragmentActivity {
+public class HorizontalViewActivity extends AdsFragmentActivity implements OpenBookSync.Host {
+
+    /** The open book kept in step with the other devices it is read on. */
+    private final OpenBookSync openBookSync = new OpenBookSync(this, () -> this.dc);
+
+    @Override public OpenBookSync getOpenBookSync() {
+        return openBookSync;
+    }
+
 
     public boolean prev = true;
     VerticalViewPager viewPager;
+    PageCurlView pageCurl;
     SeekBar seekBar;
     View showRewardVideo;
     TextView toastBrightnessText, floatingBookmarkTextView, maxSeek, currentSeek, pagesCountIndicator,
@@ -140,6 +162,8 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
     TTSControlsView ttsActive;
     TTSControlsView ttsActivePage;
     FrameLayout anchor;
+    DrawView drawView;
+    ImageView editTop2;
     UnderlineImageView onCrop, onBC;
     ImageView moveCenter, lockModelImage, linkHistory, onModeChange, outline, onMove, textToSpeach, onPageFlip1,
             anchorX, anchorY, pagesBookmark;
@@ -150,10 +174,17 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
     CopyAsyncTask loadinAsyncTask;
     /** The book being opened, as BookOpenGuard knows it, and the mark this open left on it. */
     private String guardedBook;
+    private String tempBook;
     private String guardMark;
     Dialog rotatoinDialog;
     volatile Boolean isInitPosistion = null;
     volatile int isInitOrientation;
+    /** The size of the page a reflowed book was laid out for when it was opened. */
+    volatile int laidOutWidth, laidOutHeight;
+    /** When a reader last recreated itself for a new window size - see relayoutIfResized. */
+    private static long lastRelayout;
+    /** Lays a reflowed book out again once its window has been made another size - see relayoutIfResized. */
+    final Runnable relayoutIfResized = this::relayoutIfResized;
     ProgressDraw progressDraw;
     View seekLine;
     LinearLayout pageshelper;
@@ -247,6 +278,7 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
     };
     private int currentScrollState;
     private volatile boolean isMyKey = false;
+    private ReaderRemote remote;
 
     @Override
     protected void onNewIntent(final Intent intent) {
@@ -269,6 +301,13 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
     @Override
     protected void onCreate(final Bundle savedInstanceState) {
+        // Started again with no book - as Android can, bringing the task back after the app
+        // went down - there is nothing to show: everything below reads the book from the intent
+        if (getIntent() == null || getIntent().getData() == null) {
+            super.onCreate(savedInstanceState);
+            finish();
+            return;
+        }
         finishOtherViewer(this, VerticalViewActivity.class);
         quickBookmark = getString(R.string.fast_bookmark);
         LOG.d("getRequestedOrientation", AppState.get().orientation, getRequestedOrientation());
@@ -285,6 +324,7 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         } else {
             setTheme(R.style.StyledIndicatorsBlack);
         }
+        TintUtil.applyInkTheme(this);
 
         DocumentController.doRotation(this);
         DocumentController.doContextMenu(this);
@@ -314,11 +354,52 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 //        }
 
         findViewById(R.id.showHypenLangPanel).setVisibility(View.GONE);
+        findViewById(R.id.showTempBookPanel).setVisibility(View.GONE);
 
+        PageImaveView.forgetPageSize();
         viewPager = (VerticalViewPager) findViewById(R.id.pager2);
         viewPager.setAccessibilityDelegate(new View.AccessibilityDelegate());
 
         viewPager.setBackgroundColor(MagicHelper.getBgColor());
+        viewPager.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol || b - t != ob - ot) {
+                checkRelayoutLater();
+            }
+        });
+
+        pageCurl = findViewById(R.id.pageCurl);
+        pageCurl.setHost(new PageCurlView.Host() {
+            @Override
+            public View pageView(int delta) {
+                if (viewPager == null || viewPager.getAdapter() == null) {
+                    return null;
+                }
+                final int pos = viewPager.getCurrentItem() + delta;
+                if (pos < 0 || pos >= viewPager.getAdapter().getCount()) {
+                    return null;
+                }
+                final Fragment fragment = getSupportFragmentManager().findFragmentByTag("f" + pos);
+                final View view = fragment == null ? null : fragment.getView();
+                if (view == null || view.getParent() != viewPager || view.getWidth() == 0) {
+                    return null;
+                }
+                return view;
+            }
+
+            @Override
+            public void turned(int delta) {
+                if (viewPager != null) {
+                    viewPager.setCurrentItem(viewPager.getCurrentItem() + delta, false);
+                }
+            }
+
+            @Override
+            public android.graphics.RectF pageRect(View pageView) {
+                final View image = pageView.findViewById(R.id.myImage1);
+                return image instanceof PageImaveView ? ((PageImaveView) image).sheetOnScreen() : null;
+            }
+        });
+        viewPager.setPageCurl(pageCurl);
 
         parentParent = findViewById(R.id.parentParent);
         pannelBookTitle = findViewById(R.id.pannelBookTitle);
@@ -340,6 +421,37 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         anchorY = (ImageView) findViewById(R.id.anchorY);
 
         showRewardVideo = ViewBinder.initRewardButton(this, R.id.showRewardVideo);
+
+        remote = new ReaderRemote(this, parentParent, new View[]{actionBar}, new View[]{bottomBar}, new ReaderRemote.Host() {
+            @Override
+            public boolean arePanelsShown() {
+                return AppState.get().isEditMode;
+            }
+
+            @Override
+            public void togglePanels() {
+                closeDialogs();
+                doShowHideWrapperControlls();
+            }
+
+            @Override
+            public boolean nextPage() {
+                HorizontalViewActivity.this.nextPage();
+                return true;
+            }
+
+            @Override
+            public boolean prevPage() {
+                HorizontalViewActivity.this.prevPage();
+                return true;
+            }
+        });
+        // A mouse click on the page and then the remote: focus is put back on the page
+        parentParent.getViewTreeObserver().addOnTouchModeChangeListener(inTouchMode -> {
+            if (!inTouchMode && remote != null) {
+                remote.focusPage();
+            }
+        });
 
         floatingBookmarkTextView = findViewById(R.id.floatingBookmark);
         floatingBookmarkTextView.setOnClickListener(new OnClickListener() {
@@ -503,6 +615,13 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
                 @Override public void onClick(View v) {
                     // Close the book and come back to the library, landing on the same tab the
                     // nav bar's Library opens. The page is saved first, as a normal close does.
+                    // Tapped while the book is still opening there is no book yet, nor a page
+                    // to save: the reader just goes (a crash on Play, 10.1.9).
+                    if (dc == null) {
+                        MainTabs2.startActivity(HorizontalViewActivity.this, UITab.getCurrentTabIndex(UITab.SearchFragment));
+                        finish();
+                        return;
+                    }
                     dc.saveCurrentPageAsync();
                     MainTabs2.startActivity(HorizontalViewActivity.this, UITab.getCurrentTabIndex(UITab.SearchFragment));
                     dc.closeActivity();
@@ -517,6 +636,12 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
                 dc.onLinkHistory();
                 showHideHistory();
             }
+        });
+        // A long press forgets the way back: the pages stay where they are, the button goes
+        linkHistory.setOnLongClickListener(v -> {
+            dc.getLinkHistory().clear();
+            showHideHistory();
+            return true;
         });
         linkHistory.setVisibility(View.GONE);
 
@@ -678,6 +803,9 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         });
         ttsActive = findViewById(R.id.ttsActive);
         moveTtsControlsIntoPanel();
+        splitPanels();
+        // The panel over the loading book as it will stand once the book is up
+        DialogsPlaylist.preparePanel(this);
         ttsActivePage = findViewById(R.id.ttsActivePage);
         ttsActivePage.onPage();
 
@@ -690,6 +818,9 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         // });
 
         onModeChange = (ImageView) findViewById(R.id.onModeChange);
+        // Ringed as the library button is
+        TintUtil.setRingColor(onModeChange, MagicHelper.getTextOrIconColor());
+        describeModeButton();
         onModeChange.setOnClickListener(new OnClickListener() {
 
             @Override
@@ -699,173 +830,12 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
                 }
 
                 MyPopupMenu p = new MyPopupMenu(v.getContext(), v);
-                p.getMenu()
-                 .add(R.string.one_page)
-                 .setIcon(R.drawable.my_glyphicons_two_page_one)
-                 .setOnMenuItemClickListener(new OnMenuItemClickListener() {
-
-                     @Override
-                     public boolean onMenuItemClick(MenuItem item) {
-                         closeDialogs();
-                         onModeChange.setImageResource(R.drawable.my_glyphicons_two_page_one);
-                         AppSP.get().isDouble = false;
-                         AppSP.get().isDoubleCoverAlone = false;
-                         AppSP.get().isCut = false;
-                         AppSP.get().isSmartReflow = false;
-
-                         SettingsManager.getBookSettings().updateFromAppState();
-                         SharedBooks.save(SettingsManager.getBookSettings());
-
-                         if (dc.isTextFormat()) {
-                             nullAdapter();
-                             dc.restartActivity();
-                             dc.cleanImageMatrix();
-                         } else {
-                             TTSEngine.get().stop();
-                             dc.cleanImageMatrix();
-                             reloadDoc.run();
-                             authoFit();
-                         }
-                         return false;
-                     }
-                 });
-                p.getMenu()
-                 .add(R.string.two_pages)
-                 .setIcon(R.drawable.my_glyphicons_two_pages_12)
-                 .setOnMenuItemClickListener(new OnMenuItemClickListener() {
-
-                     @Override
-                     public boolean onMenuItemClick(MenuItem item) {
-
-                         closeDialogs();
-                         onModeChange.setImageResource(R.drawable.my_glyphicons_two_pages_12);
-                         AppSP.get().isDouble = true;
-                         AppSP.get().isCut = false;
-                         AppSP.get().isDoubleCoverAlone = false;
-                         AppSP.get().isSmartReflow = false;
-
-                         SettingsManager.getBookSettings().updateFromAppState();
-                         SharedBooks.save(SettingsManager.getBookSettings());
-
-                         if (dc.isTextFormat()) {
-                             nullAdapter();
-                             dc.restartActivity();
-                             dc.cleanImageMatrix();
-                         } else {
-                             TTSEngine.get().stop();
-                             dc.cleanImageMatrix();
-                             reloadDoc.run();
-                             authoFit();
-                         }
-                         return false;
-                     }
-                 });
-                if (!dc.isTextFormat()) {
-                    p.getMenu()
-                     .add(R.string.two_pages_cover)
-                     .setIcon(R.drawable.my_glyphicons_two_pages_23)
-                     .setOnMenuItemClickListener(new OnMenuItemClickListener() {
-
-                         @Override
-                         public boolean onMenuItemClick(MenuItem item) {
-
-                             closeDialogs();
-                             onModeChange.setImageResource(R.drawable.my_glyphicons_two_pages_23);
-                             AppSP.get().isDouble = true;
-                             AppSP.get().isCut = false;
-                             AppSP.get().isDoubleCoverAlone = true;
-                             AppSP.get().isSmartReflow = false;
-                             SettingsManager.getBookSettings().updateFromAppState();
-                             SharedBooks.save(SettingsManager.getBookSettings());
-
-                             if (dc.isTextFormat()) {
-                                 nullAdapter();
-                                 dc.restartActivity();
-                                 dc.cleanImageMatrix();
-                             } else {
-                                 TTSEngine.get().stop();
-                                 dc.cleanImageMatrix();
-                                 reloadDoc.run();
-                                 authoFit();
-                             }
-                             return false;
-                         }
-                     });
-                }
-                if (!dc.isTextFormat()) {
-                    p.getMenu()
-                     .add(R.string.half_page)
-                     .setIcon(R.drawable.my_glyphicons_page_split)
-                     .setOnMenuItemClickListener(new OnMenuItemClickListener() {
-
-                         @Override
-                         public boolean onMenuItemClick(MenuItem item) {
-
-                             closeDialogs();
-                             onModeChange.setImageResource(R.drawable.my_glyphicons_page_split);
-                             AppSP.get().isDouble = false;
-                             AppSP.get().isCut = true;
-                             AppSP.get().isSmartReflow = false;
-                             // AppSP.get().isCrop = false;
-                             SettingsManager.getBookSettings().updateFromAppState();
-                             SharedBooks.save(SettingsManager.getBookSettings());
-
-                             TTSEngine.get().stop();
-
-                             // onCrop.underline(AppSP.get().isCrop);
-
-                             dc.cleanImageMatrix();
-                             reloadDoc.run();
-                             authoFit();
-                             return false;
-                         }
-                     });
-                }
-                if ((AppsConfig.IS_FDROID || AppState.get().isExperimental) && !dc.isTextFormat()) {
-                    p.getMenu()
-                     .add(getString(R.string.smart_reflow))
-                     .setIcon(R.drawable.glyphicons_108_text_resize)
-                     .setOnMenuItemClickListener(new OnMenuItemClickListener() {
-
-                         @Override
-                         public boolean onMenuItemClick(MenuItem item) {
-                             closeDialogs();
-                             onModeChange.setImageResource(R.drawable.glyphicons_108_text_resize);
-                             AppSP.get().isDouble = false;
-                             AppSP.get().isCut = false;
-                             AppSP.get().isCrop = false;
-                             AppSP.get().isSmartReflow = true;
-
-                             SettingsManager.getBookSettings().updateFromAppState();
-                             SharedBooks.save(SettingsManager.getBookSettings());
-
-                             TTSEngine.get().stop();
-
-                             // onCrop.underline(AppSP.get().isCrop);
-
-                             dc.cleanImageMatrix();
-                             reloadDoc.run();
-                             authoFit();
-                             return false;
-                         }
-                     });
-                }
-                p.getMenu().add(getString(R.string.rotate)).setIcon(R.drawable.glyphicons_basic_86_reload).setOnMenuItemClickListener(new OnMenuItemClickListener() {
-
-                    @Override
-                    public boolean onMenuItemClick(MenuItem item) {
-                        MenuBuilderM.addRotateMenu(v, null, new Runnable() {
-
-                            @Override
-                            public void run() {
-                                dc.cleanImageMatrix();
-                                reloadDoc.run();
-                                authoFit();
-                            }
-                        }).show();
-                        return false;
-                    }
-                });
+                MenuBuilderM.addViewModes(v, p, dc);
+                MenuBuilderM.addPageLayouts(p, dc.isTextFormat()
+                        ? new int[]{MenuBuilderM.LAYOUT_ONE, MenuBuilderM.LAYOUT_TWO}
+                        : new int[]{MenuBuilderM.LAYOUT_HALF, MenuBuilderM.LAYOUT_ONE, MenuBuilderM.LAYOUT_TWO,
+                                MenuBuilderM.LAYOUT_COVER_TWO}, layout -> applyPageLayout(layout));
+                MenuBuilderM.addPageEffects(v, p, dc);
                 p.show();
                 Keyboards.hideNavigation(HorizontalViewActivity.this);
 
@@ -874,9 +844,6 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
         onCrop = (UnderlineImageView) findViewById(R.id.onCrop);
         onCrop.setVisibility(isTextFomat && !AppSP.get().isCrop ? View.GONE : View.VISIBLE);
-        if(AppState.get().isExperimental){
-            onCrop.setVisibility(View.VISIBLE);
-        }
 
         onCrop.setOnClickListener(v -> DragingDialogs.dialogCustomCrop(anchor, dc, onCropChange));
         onCrop.setOnLongClickListener(v -> {
@@ -956,7 +923,10 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
             @Override
             public void onClick(final View v) {
-                nullAdapter();
+                // A PDF drawn on is asked about over its page, not over an emptied reader
+                if (dc == null || !dc.hasPDFAnnotations()) {
+                    nullAdapter();
+                }
                 closeDialogs();
                 showInterstitial();
             }
@@ -965,7 +935,11 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
         onClose.setOnLongClickListener(onCloseLongClick);
 
-        findViewById(R.id.editTop2).setVisibility(View.GONE);
+        drawView = findViewById(R.id.drawView);
+        editTop2 = findViewById(R.id.editTop2);
+        editTop2.setVisibility(View.GONE);
+        editTop2.setOnClickListener(v -> DragingDialogs.dialogEditColors(anchor, dc, drawView, false, () -> {
+        }));
         findViewById(R.id.nextTypeBootom).setVisibility(View.GONE);
 
         lockModelImage = (ImageView) findViewById(R.id.lockUnlock);
@@ -997,6 +971,8 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
             protected void onPreExecute() {
 
                 start = System.currentTimeMillis();
+                bookLoading = true;
+                showTtsControls();
                 // Nothing to close while the book is still coming up: the panel is what the
                 // reader is waiting on, and a close there would leave them looking at a blank
                 // page. The button comes back once the book is up.
@@ -1019,22 +995,26 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
                     LOG.d("doRotation(this)", AppState.get().orientation, HorizontalViewActivity.this.getRequestedOrientation());
                     try {
                         //Thread.sleep(3000);
-
+                        // The book is laid out at the size of the pager, so it waits for the pager
+                        // to have one. Looked at every 10 ms: every 250 ms, each book opened waited
+                        // a whole step - the pager was laid out long before
                         while (viewPager.getHeight() == 0) {
-                            Thread.sleep(250);
+                            Thread.sleep(10);
                         }
+                        // A turn the book asks for: up to 5 seconds for the screen to turn
                         int count = 0;
-                        if (AppState.get().orientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE || AppState.get().orientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
-                            while (viewPager.getHeight() > viewPager.getWidth() && count < 20) {
-                                Thread.sleep(250);
+                        if (AppState.get().orientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE || AppState.get().orientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE || AppState.get().orientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE) {
+                            while (viewPager.getHeight() > viewPager.getWidth() && count < 500) {
+                                Thread.sleep(10);
                                 count++;
                             }
-                        } else if (AppState.get().orientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT || AppState.get().orientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT) {
-                            while (viewPager.getWidth() > viewPager.getHeight() && count < 20) {
-                                Thread.sleep(250);
+                        } else if (AppState.get().orientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT || AppState.get().orientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT || AppState.get().orientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT) {
+                            while (viewPager.getWidth() > viewPager.getHeight() && count < 500) {
+                                Thread.sleep(10);
                                 count++;
                             }
                         }
+                        waitForSettledPageSize();
 
                         HorizontalViewActivity.this.runOnUiThread(new Runnable() {
 
@@ -1072,6 +1052,8 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
             @Override
             protected void onPostExecute(Object result) {
+                bookLoading = false;
+                showTtsControls();
                 if (AppsConfig.IS_LOG) {
                     long time = System.currentTimeMillis() - start;
                     float sec = (float) time / 1000;
@@ -1177,12 +1159,20 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
                     loadUI();
 
                     // AppState.get().isEditMode = false; //remember last
+                    // Opened with a TV remote: the page alone, which has the focus
+                    boolean byRemote = !parentParent.isInTouchMode();
+                    if (byRemote) {
+                        AppState.get().isEditMode = false;
+                    }
                     if (AppState.get().isEnableAccessibility) {
                         AppState.get().isEditMode = true;
                     }
                     int pageFromUri = dc.getCurentPage();
                     updateUI(pageFromUri);
                     hideShow();
+                    if (byRemote) {
+                        parentParent.requestFocus();
+                    }
 
                     Apps.accessibilityText(HorizontalViewActivity.this, getString(R.string.book_is_open), getString(R.string.m_current_page), " " + dc.getCurentPageFirst1());
 
@@ -1194,11 +1184,9 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
                     isInitOrientation = AppState.get().orientation;
 
                     updateIconMode();
+                    dc.syncTtsPlace();
 
                     onCrop.setVisibility(dc.isTextFormat() && !AppSP.get().isCrop ? View.GONE : View.VISIBLE);
-                    if(AppState.get().isExperimental){
-                        onCrop.setVisibility(View.VISIBLE);
-                    }
                     onMove.setVisibility(DocumentController.isEinkOrMode(HorizontalViewActivity.this) && !dc.isTextFormat() ? View.VISIBLE : View.GONE);
 
                     onCrop.underline(AppSP.get().isCrop);
@@ -1207,6 +1195,12 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
                     ttsActive.setDC(dc);
                     ttsActive.hideStop();
                     ttsActivePage.setDC(dc);
+                    // Back on the page being read, the panels make way for it
+                    ttsActive.setOnCurrentPage(() -> {
+                        if (AppState.get().isEditMode) {
+                            doShowHideWrapperControlls();
+                        }
+                    });
                     ttsActive.addOnDialogRunnable(new Runnable() {
 
                         @Override
@@ -1226,6 +1220,7 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
                     }
 
                     HypenPanelHelper.init(parentParent, dc);
+                    TempBookPanelHelper.init(parentParent, dc);
 
                 }
 
@@ -1235,6 +1230,9 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         };
         // The app died opening this book last time: offer LibreraX before trying again
         guardedBook = Apps.getBookPathFromActivity(this);
+        // Another app's book: its copy stays while a reader has it open
+        tempBook = guardedBook;
+        TempBook.readerOpened(tempBook);
         if (BookOpenGuard.crashedLastTime(this, guardedBook)) {
             BookOpenGuard.forget(this, guardedBook);
             LibreraX.showCannotOpen(this, getIntent().getData(), true, () -> {
@@ -1299,6 +1297,51 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
     };
 
     @Subscribe(threadMode = ThreadMode.MAIN)
+    public void onSelectAnnotation(MessageSelectAnnotation select) {
+        if (dc == null || !dc.isAnnotationsInsideDocument()) {
+            return;
+        }
+        dc.selectedAnnotation = select.annotation;
+        DragingDialogs.dialogEditColors(anchor, dc, drawView, true, () -> {
+        });
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    public void onEraseAnnotation(MessageEraseAnnotation erase) {
+        if (dc != null) {
+            dc.deleteAnnotation(erase.annotation.getPageHandler(), erase.annotation.getPage(), erase.annotation.getIndex());
+        }
+    }
+
+    /**
+     * The pen, as scroll mode has it, for a PDF that can take annotations - except where the
+     * page on screen is not the page as the book has it: split in half, turned, or a cropped
+     * spread, none of which a stroke can be mapped back from.
+     */
+    private void updateEditIcon() {
+        if (editTop2 == null || dc == null) {
+            return;
+        }
+        final boolean mappable = !AppSP.get().isCut && AppState.get().rotate == 0 && !(AppSP.get().isCrop && AppSP.get().isDouble);
+        editTop2.setVisibility(dc.isAnnotationsInsideDocument() && mappable ? View.VISIBLE : View.GONE);
+    }
+
+    /** A PDF drawn on is written, or not, before the book closes - as scroll mode asks. */
+    @Override
+    public void showInterstitial() {
+        if (dc != null && dc.hasPDFAnnotations()) {
+            dc.saveAnnotationsAndClose(dc::saveAnnotations, HorizontalViewActivity.super::showInterstitial);
+            return;
+        }
+        super.showInterstitial();
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
+    public void onEditMark(MessageEditMark edit) {
+        DragingDialogs.dialogEditMark(anchor, dc, onRefresh, edit);
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
     public void updates(NotifyAllFragments notify){
         DialogsPlaylist.dispalyPlaylist(HorizontalViewActivity.this, dc);
     }
@@ -1359,8 +1402,6 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
             }
         } else if (AppSP.get().isCut) {
             onModeChange.setImageResource(R.drawable.my_glyphicons_page_split);
-        } else if (AppSP.get().isSmartReflow) {
-            onModeChange.setImageResource(R.drawable.glyphicons_108_text_resize);
         } else {
             onModeChange.setImageResource(R.drawable.my_glyphicons_two_page_one);
         }
@@ -1384,6 +1425,10 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
     }
 
     public void updateSeekBarColorAndSize() {
+        // As see-through as the status bar settings have the panels
+        TintUtil.setReaderBar(actionBar, AppState.get().transparencyUI, true);
+        TintUtil.setReaderBar(bottomBar, AppState.get().transparencyUI, false);
+        DocumentController.repaintBarStrips(this);
 
         TintUtil.setTintText(pagesPower, TintUtil.getStatusBarTextColor());
         TintUtil.setTintText(pagesTime, TintUtil.getStatusBarTextColor());
@@ -1497,6 +1542,8 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
     public void showHideHistory() {
         linkHistory.setVisibility(!dc.getLinkHistory().isEmpty() ? View.VISIBLE : View.GONE);
+        // It is in the seek line's row, which stands for it when the seek bar is off
+        com.foobnix.pdf.info.view.SeekLine.show(seekLine, AppState.get().isEditMode);
 
     }
 
@@ -1574,6 +1621,11 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         super.onStart();
         // Analytics.onStart(this);
         EventBus.getDefault().register(this);
+        for (Fragment fragment : getSupportFragmentManager().getFragments()) {
+            if (fragment instanceof ImagePageFragment) {
+                ((ImagePageFragment) fragment).restoreImage();
+            }
+        }
 
     }
 
@@ -1585,7 +1637,31 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         if (flippingHandler != null) {
             flippingHandler.removeCallbacksAndMessages(null);
         }
+        releaseHiddenPages();
 
+    }
+
+    /**
+     * Google Play counts the bitmaps of a process in the background, and each page here is a whole
+     * screen at {@link AppState#pageQuality}. The page on screen stays, so coming back from a
+     * dictionary does not show it being drawn again.
+     */
+    private void releaseHiddenPages() {
+        if (viewPager == null) {
+            return;
+        }
+        final int current = viewPager.getCurrentItem();
+        for (Fragment fragment : getSupportFragmentManager().getFragments()) {
+            if (fragment instanceof ImagePageFragment && ((ImagePageFragment) fragment).getPage() != current) {
+                ((ImagePageFragment) fragment).releaseImage();
+            }
+        }
+        // Glide takes a page it is given back on the next turn of the main thread, into its memory
+        // cache, and what that cache lets go of reaches its bitmap pool on the turn after
+        handler.post(() -> {
+            IMG.clearMemoryCache();
+            handler.post(IMG::clearMemoryCache);
+        });
     }
 
     @Override
@@ -1593,6 +1669,8 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         super.onDestroy();
         // Closed, not crashed: whatever happened, it is not a crash to remember
         BookOpenGuard.opened(this, guardedBook, guardMark);
+        TempBook.readerClosed(tempBook);
+        tempBook = null;
 
         if (loadinAsyncTask != null) {
             try {
@@ -1632,6 +1710,7 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        TempHolder.isReaderOnScreen = true;
 
         DocumentController.chooseFullScreen(this, AppState.get().fullScreenMode);
         DocumentController.doRotation(this);
@@ -1647,6 +1726,7 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         if (dc != null) {
             dc.goToPageByTTS();
         }
+        openBookSync.onResume();
 
         handler.removeCallbacks(closeRunnable);
         handlerTimer.removeCallbacks(updateTimePower);
@@ -1667,27 +1747,44 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        TempHolder.isReaderOnScreen = false;
         AppProfile.save(this);
         TempHolder.isSeaching = false;
         TempHolder.isActiveSpeedRead.set(false);
+        if (pageCurl != null) {
+            pageCurl.finishNow();
+        }
         if (dc != null) {
             dc.saveCurrentPageOnPause();
         }
         //handler.postDelayed(closeRunnable, AppState.APP_CLOSE_AUTOMATIC);
         handlerTimer.removeCallbacks(updateTimePower);
+        openBookSync.onPause();
         GFile.runSyncService(this);
     }
 
     public synchronized void nextPage() {
+        if (dc == null || viewPager == null) {
+            return;
+        }
         flippingTimer = 0;
+        // A turn on its way ends first: this one goes on from the page it came to
+        final boolean wasTurning = pageCurl != null && pageCurl.isBusy();
+        if (wasTurning) {
+            pageCurl.finishNow();
+        }
 
         boolean isAnimate = AppState.get().isScrollAnimation;
         long lx = System.currentTimeMillis() - lastClick;
         LOG.d("lastClick", lx);
-        if (lx < lastClickMaxTime) {
+        final boolean fast = lx < lastClickMaxTime;
+        if (fast) {
             isAnimate = false;
         }
         lastClick = System.currentTimeMillis();
+        if (!fast && !wasTurning && PageCurlView.isOn() && pageCurl.turn(1, tapX, tapY)) {
+            return;
+        }
         viewPager.setCurrentItem(dc.getCurentPage() + 1, isAnimate);
     }
 
@@ -1709,14 +1806,69 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
     };
 
     public synchronized void prevPage() {
+        if (dc == null || viewPager == null) {
+            return;
+        }
         flippingTimer = 0;
+        final boolean wasTurning = pageCurl != null && pageCurl.isBusy();
+        if (wasTurning) {
+            pageCurl.finishNow();
+        }
 
         boolean isAnimate = AppState.get().isScrollAnimation;
-        if (System.currentTimeMillis() - lastClick < lastClickMaxTime) {
+        final boolean fast = System.currentTimeMillis() - lastClick < lastClickMaxTime;
+        if (fast) {
             isAnimate = false;
         }
         lastClick = System.currentTimeMillis();
+        if (!fast && !wasTurning && PageCurlView.isOn() && pageCurl.turn(-1, tapX, tapY)) {
+            return;
+        }
         viewPager.setCurrentItem(dc.getCurentPage() - 1, isAnimate);
+    }
+
+    /** Where on the reader the tap turning the page now is, NaN when not a tap. */
+    private float tapX = Float.NaN, tapY = Float.NaN;
+
+    private void tapAt(int x, int y) {
+        if (clickUtils.isClickRight(x, y) && AppState.get().tapZoneRight != AppState.TAP_DO_NOTHING) {
+            if (AppState.get().tapZoneRight == AppState.TAP_NEXT_PAGE) {
+                nextPage();
+            } else {
+                prevPage();
+            }
+        } else if (clickUtils.isClickLeft(x, y) && AppState.get().tapZoneLeft != AppState.TAP_DO_NOTHING) {
+            if (AppState.get().tapZoneLeft == AppState.TAP_PREV_PAGE) {
+                prevPage();
+            } else {
+                nextPage();
+            }
+        } else if (clickUtils.isClickTop(x, y) && AppState.get().tapZoneTop != AppState.TAP_DO_NOTHING) {
+            if (AppState.get().tapZoneTop == AppState.TAP_PREV_PAGE) {
+                prevPage();
+            } else {
+                nextPage();
+            }
+
+        } else if (clickUtils.isClickBottom(x, y) && AppState.get().tapZoneBottom != AppState.TAP_DO_NOTHING) {
+            if (AppState.get().tapZoneBottom == AppState.TAP_NEXT_PAGE) {
+                nextPage();
+            } else {
+                prevPage();
+            }
+
+        } else {
+            LOG.d("Click-center!", x, y);
+            handler.removeCallbacks(doShowHideWrapperControllsRunnable);
+            if (AppState.get().doubleClickAction1 == AppState.DOUBLE_CLICK_NOTHING) {
+                // No double tap to wait for: the panels come at once
+                doShowHideWrapperControllsRunnable.run();
+            } else {
+                // A second tap within the moment is a double tap, and shows no panels
+                handler.postDelayed(doShowHideWrapperControllsRunnable, 250);
+            }
+            // Toast.makeText(this, "Click", Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Subscribe
@@ -1747,37 +1899,14 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
             int x = (int) ev.getX();
             int y = (int) ev.getY();
-            if (clickUtils.isClickRight(x, y) && AppState.get().tapZoneRight != AppState.TAP_DO_NOTHING) {
-                if (AppState.get().tapZoneRight == AppState.TAP_NEXT_PAGE) {
-                    nextPage();
-                } else {
-                    prevPage();
-                }
-            } else if (clickUtils.isClickLeft(x, y) && AppState.get().tapZoneLeft != AppState.TAP_DO_NOTHING) {
-                if (AppState.get().tapZoneLeft == AppState.TAP_PREV_PAGE) {
-                    prevPage();
-                } else {
-                    nextPage();
-                }
-            } else if (clickUtils.isClickTop(x, y) && AppState.get().tapZoneTop != AppState.TAP_DO_NOTHING) {
-                if (AppState.get().tapZoneTop == AppState.TAP_PREV_PAGE) {
-                    prevPage();
-                } else {
-                    nextPage();
-                }
-
-            } else if (clickUtils.isClickBottom(x, y) && AppState.get().tapZoneBottom != AppState.TAP_DO_NOTHING) {
-                if (AppState.get().tapZoneBottom == AppState.TAP_NEXT_PAGE) {
-                    nextPage();
-                } else {
-                    prevPage();
-                }
-
-            } else {
-                LOG.d("Click-center!", x, y);
-                handler.removeCallbacks(doShowHideWrapperControllsRunnable);
-                handler.postDelayed(doShowHideWrapperControllsRunnable, 250);
-                // Toast.makeText(this, "Click", Toast.LENGTH_SHORT).show();
+            // A page turned by this tap curls from where the finger is
+            tapX = ev.getX();
+            tapY = ev.getY();
+            try {
+                tapAt(x, y);
+            } finally {
+                tapX = Float.NaN;
+                tapY = Float.NaN;
             }
         } else if (ev.getMessage().equals(MessageEvent.MESSAGE_DOUBLE_TAP)) {
             handler.removeCallbacks(doShowHideWrapperControllsRunnable);
@@ -1809,8 +1938,12 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
                 }
             }
         } else if (ev.getMessage().equals(MessageEvent.MESSAGE_GOTO_PAGE_BY_LINK)) {
+            final String note = TxtUtils.isEmpty(ev.getBody()) ? dc.getTappedNote(ev.getWord()) : null;
             if (ev.getPage() == -1 && TxtUtils.isNotEmpty(ev.getBody())) {
                 AlertDialogs.openUrl(this, ev.getBody());
+            } else if (note != null) {
+                AppState.get().selectedText = note;
+                DragingDialogs.dialogFooterNotes(anchor, dc, this::showHideHistory);
             } else {
                 dc.getLinkHistory().add(dc.getCurentPage() + 1);
                 dc.onGoToPage(ev.getPage() + 1);
@@ -1835,10 +1968,118 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
     private void doShowHideWrapperControlls() {
         AppState.get().isEditMode = !AppState.get().isEditMode;
         hideShow();
+        if (remote != null) {
+            remote.focusPage();
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (ReaderRemote.keepFocusIn(anchor, event)) {
+            return true;
+        }
+        if (remote != null && dc != null && (anchor == null || anchor.getVisibility() != View.VISIBLE) && remote.dispatchKeyEvent(event)) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private static boolean isArrow(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                || keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN;
+    }
+
+    /**
+     * A reflowed book is laid out once, for the size the page has when it opens. In a window
+     * of its own - Samsung DeX, Android's desktop windows, beside another app - the page is
+     * first measured before the window's title bar and the system's bars are taken off it, and
+     * while the window may still be getting its size, so the book came out laid out for a page
+     * taller or wider than the one shown and was cut off. There the size is waited for until it
+     * holds. On a phone's full screen it is already final, and the open is not held up.
+     * Called off the main thread, while the book is being opened.
+     */
+    void waitForSettledPageSize() throws InterruptedException {
+        if (!isInMultiWindowMode()) {
+            return;
+        }
+        int w = viewPager.getWidth();
+        int h = viewPager.getHeight();
+        int same = 0;
+        // Three looks 100 ms apart that agree, two seconds at most
+        for (int i = 0; i < 20 && same < 3; i++) {
+            Thread.sleep(100);
+            final int nw = viewPager.getWidth();
+            final int nh = viewPager.getHeight();
+            if (nw == w && nh == h) {
+                same++;
+            } else {
+                LOG.d("waitForSettledPageSize", w + "x" + h, "->", nw + "x" + nh);
+                w = nw;
+                h = nh;
+                same = 0;
+            }
+        }
+    }
+
+    /** Has the page size looked at again once the window has settled. */
+    void checkRelayoutLater() {
+        if (viewPager == null) {
+            return;
+        }
+        viewPager.removeCallbacks(relayoutIfResized);
+        viewPager.postDelayed(relayoutIfResized, 500);
+    }
+
+    /**
+     * A reflowed book is laid out once, for the size the page had when it was opened, and its
+     * pages are pictures of that size. A window can be given another size without the reader
+     * being relaunched: Samsung DeX switching a window between maximized (above the taskbar,
+     * under its title bar) and full screen changes its height only, and onConfigurationChanged
+     * acts on a reflowed book only when the screen turns. The pages then no longer fit - a band
+     * of the background over and under them, or cut off. The reader is recreated for the new
+     * size, the way the system relaunches it: in the same task and window, the open book kept
+     * and laid out again. A turn is asked about in onConfigurationChanged; while the panels are
+     * up nothing is done, and it is looked at again when they go. Once in three seconds at most,
+     * so a size that will not settle cannot keep the reader starting over.
+     */
+    void relayoutIfResized() {
+        if (isInitPosistion == null || dc == null || !dc.isTextFormat() || isFinishing()) {
+            return;
+        }
+        if (!isInMultiWindowMode() || AppState.get().isEditMode) {
+            return;
+        }
+        final int w = viewPager.getWidth();
+        final int h = viewPager.getHeight();
+        if (w == 0 || h == 0 || laidOutWidth == 0 || laidOutHeight == 0) {
+            return;
+        }
+        if (Math.abs(w - laidOutWidth) <= 1 && Math.abs(h - laidOutHeight) <= 1) {
+            return;
+        }
+        if ((h > w) != (laidOutHeight > laidOutWidth)) {
+            return;
+        }
+        final long now = android.os.SystemClock.uptimeMillis();
+        if (now - lastRelayout < 3000) {
+            LOG.d("relayoutIfResized", "skipped, too soon", laidOutWidth + "x" + laidOutHeight, "->", w + "x" + h);
+            return;
+        }
+        lastRelayout = now;
+        LOG.d("relayoutIfResized", laidOutWidth + "x" + laidOutHeight, "->", w + "x" + h);
+        AppProfile.save(this);
+        recreate();
     }
 
     public void initAsync(int w, int h) {
+        laidOutWidth = w;
+        laidOutHeight = h;
         dc = new HorizontalModeController(this, w, h) {
+            @Override
+            public void togglePanels() {
+                doShowHideWrapperControlls();
+            }
+
             @Override
             public void onGoToPageImpl(int page) {
                 updateUI(page);
@@ -1852,6 +2093,20 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
             @Override
             public void showInterstialAndClose() {
                 showInterstitial();
+            }
+
+            @Override
+            public PageImaveView getPageView() {
+                final ImagePageFragment page = (ImagePageFragment) getSupportFragmentManager().findFragmentByTag("f" + viewPager.getCurrentItem());
+                return page != null ? page.getImage() : null;
+            }
+
+            @Override
+            public void reloadPage() {
+                // Glide hands back the bitmap still on screen for the same key, memory cache
+                // cleared or not, so the page drawn on is asked for under a new one
+                PageImageState.get().pagesGeneration++;
+                reloadDocBrigntness.run();
             }
 
         };
@@ -1877,6 +2132,7 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         maxSeek.setContentDescription(dc.getString(R.string.m_total_pages) + " " + info.textPage);
 
         seekBar.setProgress(page);
+        PageImageState.currentPage = page;
         if (dc != null) {
             dc.currentPage = page;
         }
@@ -1923,11 +2179,13 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         if (closePlaylist == null) {
             return;
         }
-        closePlaylist.setVisibility(show && AppState.get().isPlayListVisible ? View.VISIBLE : View.INVISIBLE);
+        // The recent panel has no close of its own any more: the button ahead of its tabs puts it away
+        closePlaylist.setVisibility(View.GONE);
     }
 
     public void loadUI() {
         showPlaylistClose(true);
+        updateEditIcon();
         titleTxt.setText(dc.getTitle());
         pannelBookTitle.setText(dc.getTitle());
         // The cover of the book now open, drawn into the mark in front of its title.
@@ -1944,6 +2202,10 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
         bottomIndicators.setOnTouchListener(new HorizontallSeekTouchEventListener(onSeek, dc.getPageCount(), false));
         progressDraw.setOnTouchListener(new HorizontallSeekTouchEventListener(onSeek, dc.getPageCount(), false));
+        // Tap zones for a finger: with the remote the page itself turns, and the status line
+        // under the panels was a stop the remote could not see
+        bottomIndicators.setFocusable(false);
+        progressDraw.setFocusable(false);
         bottomIndicators.setOnClickListener(new OnClickListener() {
 
             @Override
@@ -1997,33 +2259,74 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
     private void tinUI() {
         // The bars are painted first: on Ink a mark takes its colour from the surface under it.
-        TintUtil.setTintBgSimple(actionBar, AppState.get().transparencyUI);
-        TintUtil.setTintBgSimple(bottomBar, AppState.get().transparencyUI);
+        TintUtil.setReaderBar(actionBar, AppState.get().transparencyUI, true);
+        TintUtil.setReaderBar(bottomBar, AppState.get().transparencyUI, false);
+        DocumentController.repaintBarStrips(this);
         TxtUtils.updateAllLinks(parentParent);
         // TintUtil.setBackgroundFillColorBottomRight(ttsActive,
         // ColorUtils.setAlphaComponent(TintUtil.color, 230));
 
     }
 
+    /**
+     * Turned on its side the panels stand their rows side by side: the book's name beside its
+     * buttons, with the close button at the end of both, and the same in the bottom panel.
+     */
+    private void splitPanels() {
+        LandscapeSplit.apply(findViewById(R.id.titleRow), findViewById(R.id.titleButtons),
+                             findViewById(R.id.bookClose), LandscapeSplit.isLandscape(this));
+        LandscapeSplit.footer(this);
+    }
+
     // The name and chapter keep a fixed width, 60% of the screen but clear of the corner
-    // buttons, so the cover beside them stays in place when the chapter changes.
+    // buttons, so the cover beside them stays in place when the chapter changes. Turned on its
+    // side the name stands in the left half of the bar beside its buttons (LandscapeSplit): it
+    // takes what that half leaves after the library button and the cover, read from the left,
+    // and the close button has gone to the end of the bar, so no room is kept for it. A width
+    // worked out from the screen there ran past the half, and the row, centred, pushed the
+    // cover under the library button.
     private void updateTitleBlockWidth() {
         final View titleBlock = findViewById(R.id.titleBlock);
-        if (titleBlock == null) {
+        if (titleBlock == null || !(titleBlock.getLayoutParams() instanceof LinearLayout.LayoutParams)) {
             return;
         }
-        final int screen = Dips.dpToPx(getResources().getConfiguration().screenWidthDp);
-        // the bar's side margins (2 x 50dip) and the cover with its gap (34 + 8dip)
-        final int room = screen - Dips.dpToPx(2 * 50 + 34 + 8);
-        titleBlock.getLayoutParams().width = Math.min(screen * 6 / 10, room);
-        titleBlock.requestLayout();
+        final boolean split = LandscapeSplit.isLandscape(this);
+        final LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) titleBlock.getLayoutParams();
+        if (split) {
+            lp.width = 0;
+            lp.weight = 1;
+        } else {
+            // The screen's own width: this screen's configuration keeps the width it opened with
+            final int screen = Dips.screenWidth();
+            // the bar's side margins (2 x 50dip) and the cover with its gap (34 + 8dip)
+            final int room = screen - Dips.dpToPx(2 * 50 + 34 + 8);
+            lp.width = Math.min(screen * 6 / 10, room);
+            lp.weight = 0;
+        }
+        titleBlock.setLayoutParams(lp);
+        if (titleBlock.getParent() instanceof View
+                && ((View) titleBlock.getParent()).getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            final View row = (View) titleBlock.getParent();
+            final ViewGroup.MarginLayoutParams rowLp = (ViewGroup.MarginLayoutParams) row.getLayoutParams();
+            rowLp.rightMargin = Dips.dpToPx(split ? 8 : 50);
+            row.setLayoutParams(rowLp);
+        }
+        final int gravity = split ? Gravity.START | Gravity.CENTER_VERTICAL : Gravity.CENTER;
+        for (int id : new int[]{R.id.title, R.id.chapter}) {
+            final TextView line = findViewById(id);
+            if (line != null) {
+                line.setGravity(gravity);
+            }
+        }
     }
 
     // @Override
     @Override
     public void onConfigurationChanged(final Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        splitPanels();
         updateTitleBlockWidth();
+        showTtsControls();
         TempHolder.isActiveSpeedRead.set(false);
         clickUtils.init();
         if (isInitPosistion == null) {
@@ -2065,6 +2368,50 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
         isInitOrientation = AppState.get().orientation;
 
+    }
+
+    /**
+     * Lays the pages out as chosen: half a page, one page, two, or two with the cover alone.
+     * Cutting the page in half or back, or a text book, opens the book again.
+     */
+    /** The page button in words, the pages and how they turn: read out, and shown on a long press. */
+    private void describeModeButton() {
+        final String text = MenuBuilderM.layoutName(this, MenuBuilderM.currentLayout()) + ", "
+                + PageEffect.name(this, PageEffect.get());
+        onModeChange.setContentDescription(text);
+        TooltipCompat.setTooltipText(onModeChange, text);
+    }
+
+    private void applyPageLayout(int layout) {
+        final boolean wasCut = AppSP.get().isCut;
+        final boolean cut = layout == MenuBuilderM.LAYOUT_HALF;
+        // The number on screen counts pages or spreads: the page of the book it stands for now
+        final int bookPage = PageUrl.fakeToReal(dc.getCurentPageFirst1());
+        closeDialogs();
+        onModeChange.setImageResource(MenuBuilderM.layoutIcon(layout));
+        AppSP.get().isCut = cut;
+        AppSP.get().isDouble = layout == MenuBuilderM.LAYOUT_TWO || layout == MenuBuilderM.LAYOUT_COVER_TWO;
+        if (!cut) {
+            AppSP.get().isDoubleCoverAlone = layout == MenuBuilderM.LAYOUT_COVER_TWO;
+        }
+        describeModeButton();
+        SettingsManager.getBookSettings().updateFromAppState();
+        SharedBooks.save(SettingsManager.getBookSettings());
+
+        if (cut) {
+            TTSEngine.get().stop();
+        }
+        if (dc.isTextFormat() || wasCut != cut) {
+            nullAdapter();
+            dc.restartActivity();
+            dc.cleanImageMatrix();
+        } else {
+            TTSEngine.get().stop();
+            dc.cleanImageMatrix();
+            dc.setCurrentPage(Math.max(0, Math.min(PageUrl.realToFake(bookPage), dc.getPageCount()) - 1));
+            reloadDoc.run();
+            authoFit();
+        }
     }
 
     public void authoFit() {
@@ -2180,6 +2527,8 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         }
         viewPager.setOffscreenPageLimit(pagesInMemory);
         LOG.d("setOffscreenPageLimit", pagesInMemory);
+        // Pages made anew, single or double: their size is not known until one is drawn
+        PageImaveView.forgetPageSize();
         viewPager.setAdapter(pagerAdapter);
         viewPager.setSaveEnabled(false);
         viewPager.setSaveFromParentEnabled(false);
@@ -2217,13 +2566,17 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         showPagesHelper();
 
         if (seekLine != null) {
-            seekLine.setVisibility(AppState.get().isEditMode && AppState.get().isShowBottomSeekBar ? View.VISIBLE : View.GONE);
+            com.foobnix.pdf.info.view.SeekLine.show(seekLine, AppState.get().isEditMode);
         }
 
         if (prev == AppState.get().isEditMode) {
             return;
         }
         prev = AppState.get().isEditMode;
+        if (!AppState.get().isEditMode) {
+            // A window resized while the panels were up is only looked at now - relayoutIfResized
+            checkRelayoutLater();
+        }
 
         if (AppsConfig.IS_LOG && animated) {
             modeName.setText(R.string.mode_horizontally);
@@ -2235,7 +2588,7 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
             actionBar.setVisibility(AppState.get().isEditMode ? View.VISIBLE : View.GONE);
             bottomBar.setVisibility(AppState.get().isEditMode ? View.VISIBLE : View.GONE);
             if (seekLine != null) {
-                seekLine.setVisibility(AppState.get().isEditMode && AppState.get().isShowBottomSeekBar ? View.VISIBLE : View.GONE);
+                com.foobnix.pdf.info.view.SeekLine.show(seekLine, AppState.get().isEditMode);
             }
             //adFrame.setVisibility(AppState.get().isEditMode ? View.VISIBLE : View.GONE);
 
@@ -2279,7 +2632,7 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
                         actionBar.setVisibility(View.VISIBLE);
                         bottomBar.setVisibility(View.VISIBLE);
                         if (seekLine != null) {
-                            seekLine.setVisibility(AppState.get().isShowBottomSeekBar ? View.VISIBLE : View.GONE);
+                            com.foobnix.pdf.info.view.SeekLine.show(seekLine, true);
                         }
                         //adFrame.setVisibility(View.VISIBLE);
                         ///adFrame.setTag(null);
@@ -2390,16 +2743,22 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         ((ViewGroup) slot).addView(ttsActive, lp);
     }
 
+    /** While the book is coming up the reading controls stay out of the upright panel. */
+    private boolean bookLoading;
+
     /**
-     * The reading controls stand with the panels while they are open. With the panels closed a
-     * second line of them stands on the page, below the words, unless the TTS dialog's advanced
-     * settings turn it off.
+     * The reading controls stand with the panels while they are open: on their side always, as
+     * half of the split row, so the book can be started from there; upright only while speech is
+     * running, and never while the book is still loading. With the panels closed a second line of
+     * them stands on the page, below the words, while speech is running, unless the TTS dialog's
+     * advanced settings turn it off.
      */
     private void showTtsControls() {
         if (ttsActive == null) {
             return;
         }
-        ttsActive.setVisibility(TxtUtils.visibleIf(!TTSEngine.get().isShutdown() && AppState.get().isEditMode));
+        final boolean shown = LandscapeSplit.isLandscape(this) || !bookLoading && !TTSEngine.get().isShutdown();
+        ttsActive.setVisibility(TxtUtils.visibleIf(AppState.get().isEditMode && shown));
         showTtsPageControls();
     }
 
@@ -2425,7 +2784,7 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
 
     @Override
     public boolean onKeyUp(final int keyCode, final KeyEvent event) {
-        if (anchor == null) {
+        if (anchor == null || dc == null) {
             return false;
         }
         LOG.d("getChildCount", anchor.getChildCount(), anchor.getVisibility() == View.VISIBLE, keyCode, isMyKey);
@@ -2501,6 +2860,13 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         LOG.d("onKeyDown", keyCode, event);
 
         isMyKey = false;
+        if (dc == null || viewPager == null) {
+            return super.onKeyDown(keyCode1, event);
+        }
+        // Focus on a panel's button or in a dialog: the arrows move it there, they turn no page
+        if (isArrow(keyCode) && remote != null && !remote.isPageFocused()) {
+            return super.onKeyDown(keyCode1, event);
+        }
 
         if (AppState.get().isUseVolumeKeys) {
 
@@ -2739,6 +3105,8 @@ public class HorizontalViewActivity extends AdsFragmentActivity {
         @Override
         public void onPageSelected(final int pos) {
             PageImageState.currentPage = pos;
+            // Zoomed in, the pages either side of this one are made sharp before they are turned to
+            PageImaveView.requestDetailAround();
             dc.setCurrentPage(viewPager.getCurrentItem());
             updateUI(pos);
 

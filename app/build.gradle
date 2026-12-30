@@ -7,8 +7,8 @@ def taskName = getGradle().getStartParameter().getTaskRequests().toString()
 
 
 ext {
-    FDroidCodeNumber = 7503
-    FDroidVersionNumber = "10.0.14"
+    FDroidCodeNumber = 7947
+    FDroidVersionNumber = "10.3.10"
 }
 
 
@@ -32,10 +32,10 @@ ext {
 
     // A build that carries MuPDF says so in its name, as plain "mupdf" - which MuPDF it was built
     // from is written beside the builds instead (mupdf<version>.txt), so a flavour keeps one name
-    // whatever it was built against. The JS flavours ship no MuPDF at all and say nothing, the
+    // whatever it was built against. The WebView flavours ship no MuPDF at all and say nothing, the
     // same rule the app itself uses to decide whether MuPDF is there (see Engines.IS_MUPDF).
     mupdfSuffix = "-mupdf"
-    mupdfSuffixFor = { String flavorName -> flavorName?.endsWith("JS") ? "" : mupdfSuffix }
+    mupdfSuffixFor = { String flavorName -> flavorName?.endsWith("W") ? "" : mupdfSuffix }
 
     println ""
     println "Version: [" + versionNumber + " - " + codeNumber + "]" + (mupdfVersion ? " MuPDF " + mupdfVersion : "")
@@ -43,6 +43,7 @@ ext {
 
 android {
     compileSdk = libs.versions.compileSdk.get().toInteger()
+    compileSdkMinor = libs.versions.compileSdkMinor.get().toInteger()
 
     namespace = "com.foobnix.pdf.info"
 
@@ -65,7 +66,8 @@ android {
     lint {
         abortOnError = true
         ignoreWarnings = true
-        checkReleaseBuilds = taskName.contains("Pro")
+        // Every release build goes through the fatal lint checks, whichever flavour it is
+        checkReleaseBuilds = true
     }
 
     testOptions {
@@ -152,17 +154,17 @@ android {
          * .mobi converters, the bitmap scaler, the comic archives, LAME, each a library of its
          * own (Builder/jni/Librera-libs.mk) - but the 23 MB libmupdf.so.
          *
-         * The name is what tells the app so: com.foobnix.pdf.info.Engines reads the "JS" suffix,
+         * The name is what tells the app so: com.foobnix.pdf.info.Engines reads the "W" suffix,
          * and AppsConfig.IS_FDROID the "fdroid" prefix. Each carries the application ID of the
          * flavour it is built from, so it replaces that one on a device rather than sitting
          * beside it.
          */
-        fdroidJS {
-            minSdk = libs.versions.minSdk.get().toInteger()
+        fdroidW {
+            minSdk = libs.versions.minSdkWebView.get().toInteger()
             dimension = "version"
             applicationId = "com.foobnix.pro.pdf.reader"
             manifestPlaceholders = [
-                    appName      : "Librera FD-JS",
+                    appName      : "LibreraW FD",
                     appIcon      : "@mipmap/icon_pdf_pro",
                     appRoundIcon : "@mipmap/icon_pdf_pro",
                     appWebClientId: "",
@@ -173,16 +175,17 @@ android {
                     admobRewardId  : "",
                     appSafeMode  : "true"
             ]
-            versionNameSuffix = '-fdroid-js'
+            versionNameSuffix = '-fdroid-webview'
         }
-        proJS {
+        proW {
+            minSdk = libs.versions.minSdkWebView.get().toInteger()
             dimension = "version"
             applicationId = "com.foobnix.pro.pdf.reader"
             manifestPlaceholders = [
-                    appName      : "Librera PRO-JS",
+                    appName      : "LibreraW PRO",
                     appIcon      : "@mipmap/icon_pdf_pro",
                     appRoundIcon : "@mipmap/icon_pdf_pro",
-                    appWebClientId: project.findProperty("proJS_appWebClientId") ?: "",
+                    appWebClientId: project.findProperty("appWebClientId") ?: "",
                     appGdriveKey : pro_appGdriveKey,
                     admobAppId   : "",
                     admobBannerId: "",
@@ -190,7 +193,7 @@ android {
                     admobRewardId  : "",
                     appSafeMode  : "false"
             ]
-            versionNameSuffix = '-js'
+            versionNameSuffix = '-webview'
         }
         librera {
             dimension = "version"
@@ -199,7 +202,7 @@ android {
                     appName      : "Librera",
                     appIcon      : "@mipmap/icon_pdf_reader",
                     appRoundIcon : "@mipmap/icon_pdf_reader",
-                    appWebClientId: project.findProperty("librera_appWebClientId") ?: "",
+                    appWebClientId: project.findProperty("appWebClientId") ?: "",
                     appGdriveKey : librera_appGdriveKey,
                     admobAppId   : librera_admobAppId,
                     admobBannerId: librera_admobBannerId,
@@ -216,7 +219,7 @@ android {
                     appName      : "Librera",
                     appIcon      : "@mipmap/icon_pdf_pro",
                     appRoundIcon : "@mipmap/icon_pdf_pro",
-                    appWebClientId: project.findProperty("pro_appWebClientId") ?: "",
+                    appWebClientId: project.findProperty("appWebClientId") ?: "",
                     appGdriveKey : pro_appGdriveKey,
                     admobAppId   : "",
                     admobBannerId: "",
@@ -232,7 +235,7 @@ android {
                     appName      : "PDF Reader",
                     appIcon      : "@mipmap/icon_pdf_classic",
                     appRoundIcon : "@mipmap/launcher_classic",
-                    appWebClientId: project.findProperty("pdf_classic_appWebClientId") ?: "",
+                    appWebClientId: project.findProperty("appWebClientId") ?: "",
                     appGdriveKey : pdf_classic_appGdriveKey,
                     admobAppId   : pdf_classic_admobAppId,
                     admobBannerId: pdf_classic_admobBannerId,
@@ -248,7 +251,7 @@ android {
                     appName      : "Book Reader",
                     appIcon      : "@mipmap/icon_pdf_droid",
                     appRoundIcon : "@mipmap/launcher_droid",
-                    appWebClientId: project.findProperty("ebooka_appWebClientId") ?: "",
+                    appWebClientId: project.findProperty("appWebClientId") ?: "",
                     appGdriveKey : ebooka_appGdriveKey,
                     admobAppId   : ebooka_admobAppId,
                     admobBannerId: ebooka_admobBannerId,
@@ -264,7 +267,7 @@ android {
                     appName      : "PDF Reader",
                     appIcon      : "@mipmap/icon_pdf_2",
                     appRoundIcon : "@mipmap/launcher_pdf_v2",
-                    appWebClientId: project.findProperty("pdf_v2_appWebClientId") ?: "",
+                    appWebClientId: project.findProperty("appWebClientId") ?: "",
                     appGdriveKey : pdf_v2_appGdriveKey,
                     admobAppId   : pdf_v2_admobAppId,
                     admobBannerId: pdf_v2_admobBannerId,
@@ -280,7 +283,7 @@ android {
                     appName      : "TTS Reader",
                     appIcon      : "@mipmap/icon_tts_reader_app",
                     appRoundIcon : "@mipmap/launcher_tts_reader_app",
-                    appWebClientId: project.findProperty("tts_reader_appWebClientId") ?: "",
+                    appWebClientId: project.findProperty("appWebClientId") ?: "",
                     appGdriveKey : tts_reader_appGdriveKey,
                     admobAppId   : tts_reader_admobAppId,
                     admobBannerId: tts_reader_admobBannerId,
@@ -296,7 +299,7 @@ android {
                     appName      : "Epub Reader",
                     appIcon      : "@mipmap/icon_epub_reader",
                     appRoundIcon : "@mipmap/launcher_epub_reader",
-                    appWebClientId: project.findProperty("epub_reader_appWebClientId") ?: "",
+                    appWebClientId: project.findProperty("appWebClientId") ?: "",
                     appGdriveKey : epub_reader_appGdriveKey,
                     admobAppId   : epub_reader_admobAppId,
                     admobBannerId: epub_reader_admobBannerId,
@@ -305,6 +308,11 @@ android {
                     appSafeMode  : "false"
             ]
         }
+    }
+    // The Android TV launcher shows a 320x180 banner, not the square icon:
+    // res/drawable-xhdpi/tv_banner_<icon>.png, named after the flavour's own icon.
+    productFlavors.configureEach { flavor ->
+        flavor.manifestPlaceholders.appBanner = flavor.manifestPlaceholders.appIcon.replace("@mipmap/icon_", "@drawable/tv_banner_")
     }
 
     sourceSets {
@@ -320,7 +328,7 @@ android {
         // libs-nomupdf the link script fills, every library of the MuPDF build but libmupdf.so.
         // src/main/jniLibs is part of every variant too, and the flavour's copies win over it;
         // libmupdf.so, which only it has, is dropped - see the jniLibs excludes further down.
-        fdroidJS {
+        fdroidW {
             java.srcDirs += 'src/noGms/java'
             jniLibs.srcDirs += 'src/noMupdf/jniLibs'
             // Everything but the flavour's own LibreraBuildConfig is the F-Droid flavour's
@@ -328,14 +336,14 @@ android {
             res.srcDirs += 'src/fdroid/res'
             assets.srcDirs = ['src/fdroid/assets', 'src/fdroid/assets/']
         }
-        proJS {
+        proW {
             jniLibs.srcDirs += 'src/noMupdf/jniLibs'
             manifest.srcFile 'src/pro/AndroidManifest.xml'
         }
         // The "Sign in with Google" sheet needs Credential Manager and Google's own credential
         // type, both of them :libDepPro's. The flavours built without that module take the
         // stand-in for it that sits with the other ones in src/noGms/java.
-        ['librera', 'pro', 'proJS', 'pdf_classic', 'ebooka', 'pdf_v2', 'tts_reader', 'epub_reader'].each { gms ->
+        ['librera', 'pro', 'proW', 'pdf_classic', 'ebooka', 'pdf_v2', 'tts_reader', 'epub_reader'].each { gms ->
             getByName(gms).java.srcDirs += 'src/gms/java'
         }
 
@@ -367,9 +375,8 @@ dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     proImplementation project(':libPro')
     fdroidImplementation project(':libPro')
-    proJSImplementation project(':libPro')
-    fdroidJSImplementation project(':libPro')
-    implementation project(':libReflow')
+    proWImplementation project(':libPro')
+    fdroidWImplementation project(':libPro')
 
     //implementation project(":shared")
 
@@ -396,20 +403,18 @@ dependencies {
 
     implementation(libs.okhttp3)
     implementation(libs.okhttp.digest)
-    implementation(libs.okio.parent)
 
 
 
 
-    implementation(libs.rtfparserkit)
 
-    implementation(libs.mammoth)
-    implementation(libs.stax.api)
 
 
     implementation(libs.zip4j)
-    // Second PDF render engine (Pdfium); the bundled MuPDF stays the default
+    // The default PDF render engine (Pdfium); the bundled MuPDF stays for every other format
     implementation(libs.pdfiumandroid)
+    // Its native document and page, for the annotations PdfiumAnnots writes through PDFium
+    implementation(libs.pdfiumandroid.core)
     implementation(libs.glide)
     annotationProcessor(libs.glide.compiler)
 
@@ -441,14 +446,16 @@ dependencies {
     pdf_classicImplementation dep_pro
     epub_readerImplementation dep_pro
     proImplementation dep_pro
-    // fdroidJS, like fdroid, is built without Google Play services: the stand-ins for them live
+    // fdroidW, like fdroid, is built without Google Play services: the stand-ins for them live
     // in src/noGms/java.
-    proJSImplementation dep_pro
+    proWImplementation dep_pro
 
 /** Testing **/
     testImplementation(libs.junit)
     testImplementation(libs.mockito.core)
     testImplementation(libs.kxml2)
+    // The real org.json: android.jar's stand-in returns empty values in JVM tests
+    testImplementation(libs.orgjson)
     androidTestImplementation(libs.runner)
     androidTestImplementation(libs.androidx.junit)
 
@@ -461,10 +468,10 @@ androidComponents {
     // The MuPDF-free flavours take their libraries from src/noMupdf/jniLibs, which has no
     // libmupdf.so. src/main/jniLibs is part of every variant and does have it, so the one
     // library is dropped here rather than kept out of the source set.
-    onVariants(selector().withFlavor("version", "fdroidJS")) { variant ->
+    onVariants(selector().withFlavor("version", "fdroidW")) { variant ->
         variant.packaging.jniLibs.excludes.add("**/libmupdf.so")
     }
-    onVariants(selector().withFlavor("version", "proJS")) { variant ->
+    onVariants(selector().withFlavor("version", "proW")) { variant ->
         variant.packaging.jniLibs.excludes.add("**/libmupdf.so")
     }
 
@@ -498,7 +505,7 @@ tasks.register("copyApks") {
 
         // Every build of this Librera in the destination is replaced. The MuPDF no longer tells
         // two builds apart - they have the same name - so there is nothing to keep back, and a
-        // JS build, which never carried the MuPDF marker, is pruned with the rest.
+        // WebView build, which never carried the MuPDF marker, is pruned with the rest.
         def own = "*"
 
         // The betas go into a folder of their own: the folders around it are shared with
@@ -528,10 +535,28 @@ tasks.register("copyApks") {
             delete fileTree("$releaseDir/$versionNumber").include("${own}.apk", "${own}.aab", "${own}-mapping.txt")
         }
 
-        def destinations = ["$buildsDir/$betaFolder"]
+        // The Testing folders (Google Drive, Dropbox) get only the builds that are tested: the
+        // 64-bit and the universal APK of these four flavours. Every APK and the bundles of a beta
+        // go to a folder of the version in Downloads, "Librera-<version>" (librera_downloads_dir in
+        // the global ~/.gradle/gradle.properties, else ~/Downloads). A release has them all in its
+        // own folder, librera_release_dir/<version>, and makes no second one.
+        def testingApks = [
+                fdroid  : ["*-arm64.apk", "*-uni.apk"],
+                fdroidW : ["*-arm64.apk", "*-uni.apk"],
+                pro     : ["*-arm64.apk", "*-uni.apk"],
+                proW    : ["*-arm64.apk", "*-uni.apk"],
+        ]
+        def testingDestinations = ["$buildsDir/$betaFolder"]
         if (betaDir) {
-            destinations.add("$betaDir/$betaFolder")
+            testingDestinations.add("$betaDir/$betaFolder")
         }
+        def downloadsDir = "${project.findProperty("librera_downloads_dir") ?: "${System.getProperty('user.home')}/Downloads"}/Librera-$versionNumber"
+        // The builds of this version there are replaced; nothing else is touched
+        if (!project.hasProperty("release")) {
+            delete fileTree(downloadsDir) { include "Librera *.apk", "Librera *.aab" }
+        }
+
+        def destinations = []
         if (project.hasProperty("release")) {
             destinations.add("$releaseDir/$versionNumber")
         }
@@ -541,9 +566,9 @@ tasks.register("copyApks") {
         // so the upload is one folder to drag rather than a pick through all of the splits.
         def githubApks = [
                 fdroid  : ["*-arm64.apk", "*-uni.apk"],
-                fdroidJS: ["*-uni.apk"],
+                fdroidW : ["*-uni.apk"],
                 pro     : ["*-arm64.apk", "*-uni.apk"],
-                proJS   : ["*-uni.apk"],
+                proW    : ["*-uni.apk"],
         ]
         if (project.hasProperty("release")) {
             destinations.each { dest ->
@@ -559,8 +584,37 @@ tasks.register("copyApks") {
                 // Both F-Droid flavours carry the F-Droid version; a build of either of them sets
                 // versionNumber to it anyway, since the task name holds "Fdroid".
                 def appName = "Librera ${flavor.capitalize()}-${flavor.startsWith('fdroid') ? FDroidVersionNumber : versionNumber}${mupdfSuffixFor(flavor)}"
+                def tested = testingApks.containsKey(flavor) ? testingApks[flavor] : []
 
                 //println "====  " + variant.buildType.name + " " +  flavor
+
+                // The tested builds to the Testing folders
+                if (!tested.isEmpty()) {
+                    testingDestinations.each { dest ->
+                        copy {
+                            from(file("build/outputs/apk/${flavor}/release/")) {
+                                tested.each { pattern -> include pattern }
+                            }
+                            into file(dest)
+                        }
+                        println "Copy (testing): '" + flavor + "' to " + dest
+                    }
+                }
+
+                // Every APK and the bundle of a beta to the version's folder in Downloads
+                if (!project.hasProperty("release")) {
+                    copy {
+                        from(file("build/outputs/apk/${flavor}/release/")) {
+                            include "*.apk"
+                        }
+                        from(file("build/outputs/bundle/${flavor}Release/")) {
+                            include "*.aab"
+                            rename { "${appName}.aab" }
+                        }
+                        into file(downloadsDir)
+                    }
+                    println "Copy (all): '" + flavor + "' to " + downloadsDir
+                }
 
                 destinations.each { dest ->
 
@@ -573,8 +627,10 @@ tasks.register("copyApks") {
                             include "*.aab"
                             rename { "${appName}.aab" }
                         }
-                        // R8 mapping for deobfuscating crash stack traces: release folder, Librera and Pro only
-                        if (project.hasProperty("release") && dest.endsWith("/$versionNumber") && flavor in ["librera", "pro"]) {
+                        // R8 mapping for deobfuscating crash stack traces, in the release folder, for
+                        // every app on Play: each is obfuscated its own way, so one app's mapping
+                        // reads nothing of another's (a PDF Reader ANR could not be read without it)
+                        if (project.hasProperty("release") && dest.endsWith("/$versionNumber")) {
                             from(file("build/outputs/mapping/${flavor}Release/")) {
                                 include "mapping.txt"
                                 rename { "${appName}-mapping.txt" }
@@ -612,7 +668,7 @@ tasks.register("copyApks") {
         // per destination, and the one from the pass before is cleared first, so what is named
         // there is what the builds in that folder actually carry.
         if (mupdfVersion) {
-            destinations.each { dest ->
+            (testingDestinations + destinations).each { dest ->
                 def folder = project.file(dest)
                 if (folder.exists()) {
                     delete fileTree(folder).include("mupdf*.txt")

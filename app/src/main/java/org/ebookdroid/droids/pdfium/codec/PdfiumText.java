@@ -34,6 +34,15 @@ class PdfiumText {
         return c == '\r' || c == '\n';
     }
 
+    /**
+     * The hyphen PDFium puts where a word is broken at the end of a line. It stands for the
+     * break as well as the hyphen: the text goes straight on with the rest of the word, with no
+     * line break after it, so the two lines either side of it read as one.
+     */
+    private static boolean isLineEndHyphen(final char c) {
+        return c == '\uFFFE' || c == '\u0002';
+    }
+
     /** The rectangles of the character ranges of one page, in PDF space. */
     private interface RangeRects {
         RectF rect(int start, int length);
@@ -72,6 +81,11 @@ class PdfiumText {
             if (byLetters) {
                 if (isLineBreak(c)) {
                     line++;
+                } else if (isLineEndHyphen(c)) {
+                    ranges.add(new int[]{i, 1});
+                    labels.add("-");
+                    lines.add(line);
+                    line++;
                 } else if (c != 0) {
                     ranges.add(new int[]{i, 1});
                     labels.add(String.valueOf(isSpace ? ' ' : c));
@@ -80,7 +94,21 @@ class PdfiumText {
                 continue;
             }
 
-            if (isSpace || isLineBreak(c) || c == 0) {
+            if (isLineEndHyphen(c)) {
+                // The two halves of a broken word go on their own lines, the first ending in a
+                // hyphen, as MuPDF gives them: selection joins them up again. As one word it
+                // would be boxed by one of its halves, and the two lines it joins boxed as one.
+                if (wordStart >= 0) {
+                    ranges.add(new int[]{wordStart, i - wordStart + 1});
+                    labels.add(text.substring(wordStart, i) + "-");
+                } else {
+                    ranges.add(new int[]{i, 1});
+                    labels.add("-");
+                }
+                lines.add(line);
+                wordStart = -1;
+                line++;
+            } else if (isSpace || isLineBreak(c) || c == 0) {
                 if (wordStart >= 0) {
                     ranges.add(new int[]{wordStart, i - wordStart});
                     labels.add(text.substring(wordStart, i));
@@ -176,9 +204,19 @@ class PdfiumText {
             if (answer != null && !answer.isEmpty()) {
                 final Map<Integer, RectF> byStart = new HashMap<Integer, RectF>(answer.size() * 2);
                 for (WordRangeRect r : answer) {
-                    if (r != null && r.getRect() != null) {
-                        byStart.put(r.getRangeStart(), r.getRect());
+                    if (r == null || r.getRect() == null) {
+                        continue;
                     }
+                    final RectF first = byStart.get(r.getRangeStart());
+                    if (first == null) {
+                        byStart.put(r.getRangeStart(), new RectF(r.getRect()));
+                    } else if (sameLine(first, r.getRect())) {
+                        // PDFium gives a rectangle per run of the same style, so a word set in
+                        // two colours - "frag=new" in a code listing - comes in pieces: all of
+                        // them make the word, or it is only as wide as its first piece.
+                        unionPdf(first, r.getRect());
+                    }
+                    // A range on two lines has a rectangle on each; the first is where it starts
                 }
                 if (!byStart.isEmpty()) {
                     return new RangeRects() {
@@ -212,36 +250,55 @@ class PdfiumText {
             if (union == null) {
                 union = new RectF(box);
             } else {
-                // The boxes are in PDF space, where "top" is the larger y, so RectF.union would
-                // read them upside down: take the extremes by value instead.
-                union.left = Math.min(union.left, Math.min(box.left, box.right));
-                union.right = Math.max(union.right, Math.max(box.left, box.right));
-                union.top = Math.max(union.top, Math.max(box.top, box.bottom));
-                union.bottom = Math.min(union.bottom, Math.min(box.top, box.bottom));
+                unionPdf(union, box);
             }
         }
         return union;
     }
 
-    /** The whole page's text, with the trailing padding PDFium leaves behind removed. */
+    /**
+     * Grows <code>union</code> over <code>box</code>. The boxes are in PDF space, where "top" is
+     * the larger y, so RectF.union would read them upside down: take the extremes by value instead.
+     */
+    private static void unionPdf(final RectF union, final RectF box) {
+        union.left = Math.min(union.left, Math.min(box.left, box.right));
+        union.right = Math.max(union.right, Math.max(box.left, box.right));
+        union.top = Math.max(union.top, Math.max(box.top, box.bottom));
+        union.bottom = Math.min(union.bottom, Math.min(box.top, box.bottom));
+    }
+
+    /** Whether two PDF-space boxes are on one line: the middle of either is within the other. */
+    static boolean sameLine(final RectF a, final RectF b) {
+        final float aLow = Math.min(a.top, a.bottom), aHigh = Math.max(a.top, a.bottom);
+        final float bLow = Math.min(b.top, b.bottom), bHigh = Math.max(b.top, b.bottom);
+        final float aMiddle = (aLow + aHigh) / 2, bMiddle = (bLow + bHigh) / 2;
+        return (bMiddle >= aLow && bMiddle <= aHigh) || (aMiddle >= bLow && aMiddle <= bHigh);
+    }
+
+    /**
+     * The whole page's text, one character per PDFium character index, so a position in it is
+     * the index PDFium's boxes and font sizes are asked for by.
+     *
+     * Not FPDFText_GetText: it leaves out the characters with no Unicode value - TeX's unmapped
+     * math glyphs - and writes a character beyond the BMP as two, so after either every word
+     * was boxed as the word before or after it ("test" highlighted on "any", Kirillov p. 64).
+     * A character with no Unicode value stays here as 0, which ends a word.
+     */
     static String text(final PdfTextPage textPage) {
         try {
             final int count = textPage.textPageCountChars();
             if (count <= 0) {
                 return "";
             }
-            String text = textPage.textPageGetText(0, count);
-            if (text == null) {
-                return "";
+            final char[] chars = new char[count];
+            for (int i = 0; i < count; i++) {
+                chars[i] = textPage.textPageGetUnicode(i);
             }
-            if (text.length() > count) {
-                text = text.substring(0, count);
-            }
-            int end = text.length();
-            while (end > 0 && text.charAt(end - 1) == 0) {
+            int end = count;
+            while (end > 0 && chars[end - 1] == 0) {
                 end--;
             }
-            return text.substring(0, end);
+            return new String(chars, 0, end);
         } catch (Throwable e) {
             LOG.e(e);
             return "";
@@ -342,6 +399,11 @@ class PdfiumText {
     private static void escape(final StringBuilder out, final String text) {
         for (int i = 0; i < text.length(); i++) {
             final char c = text.charAt(i);
+            if (isLineEndHyphen(c) || c == 0) {
+                // The broken word is read whole: the line it was broken at is not there.
+                // 0 is a glyph with no Unicode value, nothing to read.
+                continue;
+            }
             switch (c) {
                 case '<':
                     out.append("&lt;");
