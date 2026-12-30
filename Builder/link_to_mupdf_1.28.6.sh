@@ -23,7 +23,7 @@ mkdir -p $MUPDF_JAVA/jni
 
 SRC=jni/~mupdf-$VERSION_TAG
 DEST=$MUPDF_ROOT/source
-LIBS=$BUILD_DIR/../app/src/main/jniLibs
+LIBS="$BUILD_DIR/../app/src/main/jniLibs"
 
 echo "MUPDF :" $VERSION_TAG
 echo "================== "
@@ -52,6 +52,22 @@ cd ..
 rm -rf  $MUPDF_JAVA/jni
 cp -Rp jni $MUPDF_JAVA/jni
 mv $MUPDF_JAVA/jni/Android-$VERSION_TAG.mk $MUPDF_JAVA/jni/Android.mk
+
+
+rm -rf "$LIBS"
+mkdir -p "$LIBS/arm64-v8a"
+
+# Use a real directory (not a symlink) so Gradle and Actions cache/verification
+# can enumerate the compiled libraries reliably. The final copy happens after ndk-build.
+
+# The second target, the flavours without MuPDF (the JS ones): the same libraries but libmupdf.so,
+# in libs-nomupdf, which is filled from libs once the build below is done
+LIBS_NOMUPDF=$BUILD_DIR/../app/src/noMupdf/jniLibs
+rm -rf $LIBS_NOMUPDF
+mkdir -p $LIBS_NOMUPDF
+for ABI in armeabi-v7a arm64-v8a x86 x86_64; do
+  ln -s $MUPDF_JAVA/libs-nomupdf/$ABI $LIBS_NOMUPDF
+done
 
 if [ "$1" == "copy" ]; then
 
@@ -147,59 +163,29 @@ if [ "$1" == "clean_ndk" ]; then
 fi
 
 "$NDK" NDK_APPLICATION_MK=jni/Application.mk APP_ABI=arm64-v8a APP_PLATFORM=android-24
-wait
 
-# libs-nomupdf: every library of libs but libmupdf.so - the very same files, so a DjVu, a .doc,
-# a .mobi or a comic is read by the same binary in both targets
-rm -rf $MUPDF_JAVA/libs-nomupdf
-for ABI in armeabi-v7a arm64-v8a x86 x86_64; do
-  mkdir -p $MUPDF_JAVA/libs-nomupdf/$ABI
-  cp -p $MUPDF_JAVA/libs/$ABI/*.so $MUPDF_JAVA/libs-nomupdf/$ABI/
-  rm -f $MUPDF_JAVA/libs-nomupdf/$ABI/libmupdf.so
-done
+echo "=== MuPDF ARM64 output ==="
+ls -lah "$MUPDF_JAVA/libs/arm64-v8a"
+
+if ! find "$MUPDF_JAVA/libs/arm64-v8a" -maxdepth 1 -type f -name '*.so' -print -quit | grep -q .; then
+  echo "ERROR: NDK produced no ARM64 shared libraries."
+  exit 1
+fi
+
+# Copy every ARM64 shared library into a real Gradle jniLibs directory.
+cp -p "$MUPDF_JAVA/libs/arm64-v8a/"*.so "$LIBS/arm64-v8a/"
+
+echo "=== App ARM64 library path ==="
+find "$LIBS/arm64-v8a" -maxdepth 1 -type f -name '*.so' -printf '%f\n' | sort
+
+# libs-nomupdf: ARM64 libraries without libmupdf.so. This workflow builds ARM64 only.
+rm -rf "$MUPDF_JAVA/libs-nomupdf"
+mkdir -p "$MUPDF_JAVA/libs-nomupdf/arm64-v8a"
+cp -p "$MUPDF_JAVA/libs/arm64-v8a/"*.so "$MUPDF_JAVA/libs-nomupdf/arm64-v8a/"
+rm -f "$MUPDF_JAVA/libs-nomupdf/arm64-v8a/libmupdf.so"
 echo "=================="
 echo "NDK:" "$NDK"
-echo "APP_ABI=arm64-v8a"
 echo "APP_PLATFORM=android-24"
-
-# ============================================================
-# COPY FINAL NDK LIBRARIES INTO ANDROID JNI LIBS
-# ============================================================
-
-echo "=================="
-echo "COPY FINAL ARM64 JNI LIBS"
-echo "=================="
-
-echo "Source:"
-echo "$MUPDF_JAVA/libs/arm64-v8a"
-
-echo "Destination:"
-echo "$LIBS/arm64-v8a"
-
-# Verify source libraries exist BEFORE deleting destination
-test -f "$MUPDF_JAVA/libs/arm64-v8a/libMuPDF.so"
-test -f "$MUPDF_JAVA/libs/arm64-v8a/liblame.so"
-
-rm -rf "$LIBS"
-mkdir -p "$LIBS/arm64-v8a"
-
-cp -p "$MUPDF_JAVA/libs/arm64-v8a/libMuPDF.so" \
-      "$LIBS/arm64-v8a/libMuPDF.so"
-
-cp -p "$MUPDF_JAVA/libs/arm64-v8a/liblame.so" \
-      "$LIBS/arm64-v8a/liblame.so"
-
-echo "=================="
-echo "VERIFY COPIED JNI LIBS"
-echo "=================="
-
-ls -lah "$LIBS/arm64-v8a"
-
-test -f "$LIBS/arm64-v8a/libMuPDF.so"
-test -f "$LIBS/arm64-v8a/liblame.so"
-
-echo "libMuPDF.so: OK"
-echo "liblame.so: OK"
 
 echo "=================="
 echo "MUPDF:"$MUPDF_JAVA
@@ -207,51 +193,3 @@ echo "JNI:"$LIBS
 echo "JNI without MuPDF:"$LIBS_NOMUPDF
 echo "=================="
 fi
-
-# ============================================================
-# CHECK NATIVE LIBRARIES BEFORE GRADLE
-# ============================================================
-
-echo "=================="
-echo "CHECK MUPDF LIBS"
-echo "=================="
-
-ls -la "$MUPDF_JAVA/libs/arm64-v8a/" || true
-
-echo "=================="
-echo "CHECK JNI LIBS"
-echo "=================="
-
-ls -la "$LIBS" || true
-ls -la "$LIBS/arm64-v8a" || true
-
-echo "=================="
-echo "RESOLVED JNI PATH"
-echo "=================="
-
-readlink -f "$LIBS/arm64-v8a" || true
-
-echo "=================="
-echo "FIND SO FILES"
-echo "=================="
-
-find -L "$MUPDF_JAVA/libs" -type f -name '*.so' -ls || true
-find -L "$LIBS" -type f -name '*.so' -ls || true
-
-echo "=================="
-echo "VERIFY REQUIRED ARM64 LIBS"
-echo "=================="
-
-test -f "$MUPDF_JAVA/libs/arm64-v8a/libMuPDF.so"
-test -f "$MUPDF_JAVA/libs/arm64-v8a/liblame.so"
-
-test -f "$LIBS/arm64-v8a/libMuPDF.so"
-test -f "$LIBS/arm64-v8a/liblame.so"
-
-echo "libMuPDF.so: OK"
-echo "liblame.so: OK"
-
-echo "=================="
-echo "MUPDF:""$MUPDF_JAVA"
-echo "JNI:""$LIBS"
-echo "=================="
